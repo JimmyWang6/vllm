@@ -316,9 +316,8 @@ fn media_error_kind(error: &llm_multimodal::MultiModalError) -> ErrorKind {
     }
 }
 
-/// Classify a processor error on already decoded media: only a payload over
-/// its decoded-size cap is the request's. The shape errors describe this
-/// process's preprocessing output or the checkpoint's processor config.
+/// The request owns its media geometry and decoded size. Other shape errors
+/// describe preprocessing output or the checkpoint's processor config.
 // TODO: `ShapeError` also carries refusals of the request's media geometry
 // (Step3-VL collapsing a 100000x32 image to 3024x0), which Python answers
 // with 400; classify those once their producers report them apart.
@@ -326,6 +325,11 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
     use llm_multimodal::TransformError;
     match error {
         TransformError::DecodedTooLarge { .. } => ErrorKind::invalid_request(),
+        // Until llm-multimodal distinguishes input geometry from tensor shape,
+        // only this specific constraint identifies an aspect ratio refusal.
+        TransformError::InvalidShape { expected, .. } if expected == "aspect ratio < 200:1" => {
+            ErrorKind::invalid_request()
+        }
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
@@ -373,7 +377,7 @@ mod tests {
     use super::*;
 
     /// Only what the request got wrong is a validation error: its media, a
-    /// content part it may not send, a payload over its decoded-size cap, too
+    /// content part it may not send, a size or aspect ratio over its limit, too
     /// many items or a modality the model does not take. A media host that
     /// timed out, a decoder or preprocessing step that failed on this side,
     /// and the model's own files are not.
@@ -396,6 +400,14 @@ mod tests {
                 bytes: 2048,
                 limit: 1024,
                 knob: "SMG_AUDIO_MAX_DECODED_BYTES",
+            }),
+            Error::from(TransformError::InvalidShape {
+                expected: "aspect ratio < 200:1".to_string(),
+                actual: vec![900, 3],
+            }),
+            Error::from(TransformError::InvalidShape {
+                expected: "4D or 5D encoder_input tensor, got 2D".to_string(),
+                actual: vec![900, 3],
             }),
             Error::from(TransformError::ShapeError(
                 "invalid resize inputs: image 28x28, token patch 0x0".to_string(),
@@ -425,6 +437,8 @@ mod tests {
             true: unsupported content part: image_embeds
             false: tracker validation error: image slot refers to a slot that was never fetched
             true: decoded audio payload is 2048 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=1024
+            true: Invalid tensor shape: expected aspect ratio < 200:1, got [900, 3]
+            false: Invalid tensor shape: expected 4D or 5D encoder_input tensor, got 2D, got [900, 3]
             false: Shape error: invalid resize inputs: image 28x28, token patch 0x0
             true: model spec test supports at most 1 audio inputs; got 2
             true: modality video is not supported by model spec test

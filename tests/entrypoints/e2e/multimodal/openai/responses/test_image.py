@@ -175,7 +175,6 @@ async def test_multi_image_input(
         assert len(response.output_text) > 0
 
 
-@pytest.mark.skip_rust_frontend("the test matches the Python HF processor's error text")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_hf_processor_error_reason(client: openai.AsyncOpenAI, model_name: str):
@@ -193,5 +192,6 @@ async def test_hf_processor_error_reason(client: openai.AsyncOpenAI, model_name:
         }
     ]
 
-    with pytest.raises(openai.BadRequestError, match="aspect ratio must be smaller"):
+    reason = r"aspect ratio (?:must be smaller than|<) 200"
+    with pytest.raises(openai.BadRequestError, match=reason):
         await client.responses.create(model=model_name, input=messages)
