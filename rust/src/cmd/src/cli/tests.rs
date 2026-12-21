@@ -92,6 +92,23 @@ fn remote_generation_requires_the_worker_context_limit() {
 }
 
 #[test]
+fn remote_generation_requires_tracing_on_the_worker() {
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--remote-generation-url",
+        "http://worker:50051",
+        "--max-model-len",
+        "1024",
+        "--otlp-traces-endpoint",
+        "collector:4317",
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
 fn remote_generation_rejects_unresolved_context_limit() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -1154,6 +1171,7 @@ fn otlp_endpoint_reaches_both_frontends_and_the_managed_engine() {
     .unwrap()
     .frontend_config()
     .unwrap();
+    assert!(config.server.api_server_options.enable_request_tracing);
     assert_eq!(
         config.otlp_traces_endpoint,
         args.runtime.otlp_traces_endpoint
@@ -4894,6 +4912,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,
@@ -5062,6 +5081,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,
@@ -5336,6 +5356,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,

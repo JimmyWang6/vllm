@@ -76,7 +76,6 @@ pub(crate) fn init(endpoint: Option<&OtlpEndpoint>) -> Result<Option<TraceGuard>
         .with_batch_exporter(exporter)
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
-    warn!("OTLP exporter initialized, but the Rust frontend does not yet emit request spans");
     Ok(Some(TraceGuard(provider)))
 }
 

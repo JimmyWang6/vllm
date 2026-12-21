@@ -703,7 +703,8 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub enable_prompt_tokens_details: bool,
 
-    /// OTLP gRPC endpoint for the trace exporter. Request spans are not yet emitted.
+    /// Plaintext OTLP gRPC endpoint for completed request spans. With remote
+    /// generation, configure tracing on the worker that drives engine-core.
     #[arg(long)]
     #[serde(default)]
     pub otlp_traces_endpoint: Option<OtlpEndpoint>,
@@ -1278,6 +1279,7 @@ impl SharedRuntimeArgs {
             },
             enable_prompt_tokens_details: self.enable_prompt_tokens_details,
             default_return_tokens_as_token_ids: self.return_tokens_as_token_ids,
+            enable_request_tracing: self.otlp_traces_endpoint.is_some(),
             enable_per_request_metrics: self.enable_per_request_metrics,
             force_include_usage: self.enable_force_include_usage,
             enable_request_id_headers: self.enable_request_id_headers,
@@ -1657,7 +1659,7 @@ pub struct ServeArgs {
     pub grpc_port: Option<u16>,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
     /// `--max-model-len` to the worker's effective context limit.
-    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
+    #[arg(long, requires = "max_model_len", conflicts_with_all = ["headless", "otlp_traces_endpoint"])]
     pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.

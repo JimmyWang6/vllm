@@ -16,6 +16,9 @@ use vllm_metrics::{
 
 use crate::FinishReason;
 
+mod trace;
+pub(crate) use trace::RequestTrace;
+
 const PROMPT_TOKEN_SOURCE_LOCAL_COMPUTE: &str = "local_compute";
 const PROMPT_TOKEN_SOURCE_LOCAL_CACHE_HIT: &str = "local_cache_hit";
 const PROMPT_TOKEN_SOURCE_EXTERNAL_KV_TRANSFER: &str = "external_kv_transfer";
@@ -27,6 +30,15 @@ pub struct RequestTimestamps {
     pub scheduled_ts: f64,
     pub first_token_ts: f64,
     pub last_token_ts: f64,
+}
+
+/// Durations in seconds shared by the terminal histograms and request span.
+struct RequestLatencies {
+    e2e: f64,
+    decode: f64,
+    queue: f64,
+    prefill: f64,
+    inference: f64,
 }
 
 /// Request-scoped metrics state tracked across streamed engine-core updates.
@@ -44,6 +56,7 @@ pub struct RequestTimestamps {
 pub(crate) struct RequestMetricsTracker {
     /// Cached request metric handles for this request's model and engine index.
     handles: Arc<RequestMetricHandles>,
+    trace: Option<Box<RequestTrace>>,
 
     arrival_time: f64,
     prompt_len: u32,
@@ -277,6 +290,7 @@ impl RequestMetricsTracker {
     /// context and the cached handles of the engine serving it.
     pub(crate) fn new(
         handles: Arc<RequestMetricHandles>,
+        trace: Option<Box<RequestTrace>>,
         arrival_time: f64,
         prompt_len: u32,
         max_tokens_param: Option<u32>,
@@ -285,6 +299,7 @@ impl RequestMetricsTracker {
     ) -> Self {
         Self {
             handles,
+            trace,
             arrival_time,
             prompt_len,
             max_tokens_param,
@@ -362,11 +377,15 @@ impl RequestMetricsTracker {
     pub(crate) fn record_finished(&self, received_at: f64, finish_reason: FinishReason) {
         let prefill_kv_computed_tokens =
             self.prompt_len.saturating_sub(self.latest_num_cached_tokens);
-        let e2e_latency_seconds = received_at - self.arrival_time;
-        let decode_time_seconds = diff_or_zero(self.last_token_ts, self.first_token_ts);
+        let latency = RequestLatencies {
+            e2e: received_at - self.arrival_time,
+            decode: diff_or_zero(self.last_token_ts, self.first_token_ts),
+            queue: diff_or_zero(self.scheduled_ts, self.queued_ts),
+            prefill: diff_or_zero(self.first_token_ts, self.scheduled_ts),
+            inference: diff_or_zero(self.last_token_ts, self.scheduled_ts),
+        };
         let time_per_output_token_seconds = if self.num_generation_tokens > 1 {
-            diff_or_zero(self.last_token_ts, self.first_token_ts)
-                / (self.num_generation_tokens - 1) as f64
+            latency.decode / (self.num_generation_tokens - 1) as f64
         } else {
             0.0
         };
@@ -404,21 +423,22 @@ impl RequestMetricsTracker {
         self.handles
             .request_prefill_kv_computed_tokens
             .observe(prefill_kv_computed_tokens as f64);
-        self.handles.e2e_request_latency_seconds.observe(e2e_latency_seconds);
-        self.handles.request_decode_time_seconds.observe(decode_time_seconds);
+        self.handles.e2e_request_latency_seconds.observe(latency.e2e);
+        self.handles.request_decode_time_seconds.observe(latency.decode);
         self.handles
             .request_time_per_output_token_seconds
             .observe(time_per_output_token_seconds);
 
+        if let Some(trace) = &self.trace
+            && !matches!(finish_reason, FinishReason::Abort)
+        {
+            trace.emit(self, received_at, &latency);
+        }
         if let Some(events) = &self.handles.events {
-            let queue_time_seconds = diff_or_zero(self.scheduled_ts, self.queued_ts);
-            let prefill_time_seconds = diff_or_zero(self.first_token_ts, self.scheduled_ts);
-            let inference_time_seconds = diff_or_zero(self.last_token_ts, self.scheduled_ts);
-
             events.request_num_preemptions.observe(self.num_preemptions as f64);
-            events.request_queue_time_seconds.observe(queue_time_seconds);
-            events.request_prefill_time_seconds.observe(prefill_time_seconds);
-            events.request_inference_time_seconds.observe(inference_time_seconds);
+            events.request_queue_time_seconds.observe(latency.queue);
+            events.request_prefill_time_seconds.observe(latency.prefill);
+            events.request_inference_time_seconds.observe(latency.inference);
         }
     }
 
@@ -590,7 +610,8 @@ mod tests {
     fn tracker_updates_timing_state_across_prefill_decode_and_finish() {
         METRICS.request.set_max_model_len(4096);
         let handles = Arc::new(resolve_request_metric_handles("model", 2, true));
-        let mut tracker = RequestMetricsTracker::new(handles, 100.0, 64, Some(128), None, true);
+        let mut tracker =
+            RequestMetricsTracker::new(handles, None, 100.0, 64, Some(128), None, true);
 
         tracker.observe_output(
             10.0,
