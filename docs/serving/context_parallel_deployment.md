@@ -77,6 +77,13 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 
 For DeepSeek-V4.1, PCP requires `DCP = 1` and cannot be combined with microbatching or MegaMoE. Speculative decoding is limited to fixed-length DSpark with `PP = 1`, and disaggregated KV transfer requires the built-in NIXL pull connector with CUDA buffers and `PP = 1`.
 
+For Kimi-K3 (NoPE MLA) and Kimi-K3.1 (packed DSA with FP8 indexer keys) on NVIDIA GPUs, use
+`--language-model-only --enforce-eager --prefill-context-parallel-size 2`.
+The full-rank KDA layers gather tokens in request order and split recurrent
+state by head, so the number of KDA heads must be divisible by `TP × PCP`.
+Use the standard decoder, `DCP = PP = DP = 1`, and disable sequence and
+expert parallelism, speculative decoding, and KV transfer.
+
 ### Decode context parallelism (DCP)
 
 Use DCP when KV cache capacity limits concurrency or when reading long KV caches during decode bottlenecks time per output token (TPOT). Without adding GPUs, DCP works for both MLA and compatible GQA/MQA models with distinct effects by phase: during prefill it primarily increases KV cache capacity, while during decode it likewise expands KV capacity and introduces a sequence-length latency tradeoff—extra cross-GPU communication overhead can degrade TPOT on short sequences, whereas spreading KV cache reads across GPUs lowers TPOT on long sequences. Benchmark DCP at your target sequence lengths before enabling it in production.
@@ -174,6 +181,7 @@ Support depends on the combination of model architecture, attention backend, har
 | **Mistral Large 4** | Supported (text) | Supported | Supported (text) | Multimodal inputs carry separate PCP restrictions. |
 | **DeepSeek-V4.1** | Limited | Limited | Not supported | PCP requires `DCP = 1`; see [Prefill context parallelism (PCP)](#prefill-context-parallelism-pcp) for constraints. |
 | **GQA / MQA** (e.g., Llama, Qwen3) | Not supported | Supported | Not supported | Requires `TP > num_kv_heads` with divisible head counts. |
+| **Kimi-K3 / K3.1** | Limited | Limited | Not supported | [Text-only PCP](#prefill-context-parallelism-pcp) shards KDA heads on NVIDIA GPUs. |
 | **Hybrid** (Full attention + Sliding Window / Linear / Mamba) | Limited | Limited | Not supported | Full attention and reference sliding-window layers can shard with DCP; ordinary sliding windows, linear attention, and Mamba state stay unsharded. |
 
 ### Serving features

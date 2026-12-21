@@ -190,6 +190,7 @@ class LatentMoERunner(MoERunner):
         # concat), an un-reduced combine output, and no sequence parallelism.
         return (
             self.moe_config.tp_size > 1
+            and self.moe_config.pcp_size == 1
             and self._shared_experts is not None
             and not self._fused_output_is_reduced
             and not self.moe_config.is_sequence_parallel

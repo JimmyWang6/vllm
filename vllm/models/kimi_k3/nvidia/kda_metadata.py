@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
         KDARecoverSSMCommitContext,
     )
+    from vllm.v1.worker.gpu.pcp_manager import PCPTokenLayout
 
 
 @cache
@@ -172,6 +173,7 @@ class KDARecoverSSMCommitMetadata:
 
 @dataclass
 class KimiK3KDAMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+    pcp_layout: "PCPTokenLayout | None" = None
     spec_token_start: int | None = None
     non_spec_token_start: int | None = None
     flashinfer_prefill_query_start_loc: torch.Tensor | None = None
@@ -659,6 +661,10 @@ class KimiK3KDAAttentionBackend(GDNAttentionBackend):
     @staticmethod
     def get_name() -> str:
         return "KIMI_K3_KDA"
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
 
     @staticmethod
     def get_builder_cls() -> type[KimiK3KDAMetadataBuilder]:

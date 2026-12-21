@@ -127,12 +127,13 @@ class Instance:
     tp: int = 1
     dp: int = 1
     dcp: int = 1
+    pcp: int = 1
     kv_config: dict | None = None
     prefix_caching: bool = True
 
     @property
     def num_gpus(self) -> int:
-        return self.tp * self.dp
+        return self.tp * self.dp * self.pcp
 
     def args(self, mode: Mode) -> list[str]:
         args = BASE_ARGS + ["--tensor-parallel-size", str(self.tp)]
@@ -142,6 +143,10 @@ class Instance:
             args += ["--data-parallel-size", str(self.dp), "--enable-expert-parallel"]
         if self.dcp > 1:
             args += ["--decode-context-parallel-size", str(self.dcp)]
+        if self.pcp > 1:
+            args += ["--prefill-context-parallel-size", str(self.pcp)]
+            if not IS_HOPPER:
+                args.append("--enforce-eager")
         if self.kv_config is not None:
             args += ["--kv-transfer-config", json.dumps(self.kv_config)]
         if not self.prefix_caching:
@@ -172,6 +177,7 @@ DEPLOYMENTS = {
     "plain": Deployment(Instance()),
     "offload": Deployment(Instance(kv_config=OFFLOAD), offload=True),
     "dcp2": Deployment(Instance(tp=2, dcp=2)),
+    "pcp2": Deployment(Instance(pcp=2)),
     "dcp2-offload": Deployment(Instance(tp=2, dcp=2, kv_config=OFFLOAD), offload=True),
     "pd": Deployment(Instance(kv_config=NIXL), prefill=Instance(kv_config=NIXL)),
     # NIXL rejects prefix caching on a hybrid decoder with a different TP.
@@ -188,7 +194,7 @@ DEPLOYMENTS = {
 
 
 def _case(name: str, mode: Mode):
-    if IS_HOPPER and name == "plain" and not mode.spec:
+    if IS_HOPPER and name in {"plain", "pcp2"} and not mode.spec:
         # The eight-layer fixture loads about 117 GiB of weights on Hopper.
         marks = [large_gpu_mark(min_gb=140)]
     else:
@@ -494,7 +500,13 @@ def test_mooncake_resend_reuses_prompt_checkpoint() -> None:
 
 
 @pytest.mark.parametrize(
-    "name, mode", [_case(name, mode) for name in DEPLOYMENTS for mode in MODES]
+    "name, mode",
+    [
+        _case(name, mode)
+        for name in DEPLOYMENTS
+        for mode in MODES
+        if name != "pcp2" or (not current_platform.is_rocm() and not mode.spec)
+    ],
 )
 def test_turns_reuse_prefix_and_match_recompute(name: str, mode: Mode) -> None:
     deployment = DEPLOYMENTS[name]

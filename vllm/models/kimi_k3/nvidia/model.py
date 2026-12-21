@@ -1100,6 +1100,22 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.use_attn_res = self.attn_res_block_size is not None
         parallel_config = vllm_config.parallel_config
         self.use_sequence_parallel = use_kimi_k3_sequence_parallel(vllm_config)
+        if parallel_config.prefill_context_parallel_size > 1:
+            if not (config.linear_attn_config or {}).get("use_full_rank_gate"):
+                raise NotImplementedError("Kimi PCP requires full-rank KDA gates.")
+            if (
+                not vllm_config.model_config.enforce_eager
+                or parallel_config.decode_context_parallel_size != 1
+                or parallel_config.pipeline_parallel_size != 1
+                or parallel_config.data_parallel_size != 1
+                or parallel_config.enable_expert_parallel
+                or vllm_config.speculative_config is not None
+                or vllm_config.kv_transfer_config is not None
+            ):
+                raise NotImplementedError(
+                    "Kimi PCP requires eager execution, DCP=PP=DP=1, and no "
+                    "expert parallelism, speculative decoding or KV transfer."
+                )
         if self.use_sequence_parallel:
             logger.info_once(
                 "Kimi K3 model-level sequence parallelism is enabled.",
@@ -1779,6 +1795,8 @@ class KimiLinearForCausalLM(
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_config
         tp_size = parallel_config.tensor_parallel_size
+        if hf_config.linear_attn_config.get("use_full_rank_gate", False):
+            tp_size *= parallel_config.prefill_context_parallel_size
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config

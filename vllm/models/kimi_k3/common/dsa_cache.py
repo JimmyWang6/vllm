@@ -18,9 +18,6 @@ from vllm.utils.torch_utils import (
     nvfp4_mla_kv_cache_full_dim,
 )
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
-from vllm.v1.attention.backends.mla.compressor_utils import (
-    get_compressed_slot_mapping,
-)
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerBackend,
     DeepseekV32IndexerMetadata,
@@ -79,8 +76,10 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        if self.use_pcp:
-            raise NotImplementedError("Kimi-K3.1 packed DSA caches with PCP")
+        if self.use_pcp and (not current_platform.is_cuda() or self.dcp_world_size > 1):
+            raise NotImplementedError(
+                "Kimi-K3.1 packed DSA caches with PCP require CUDA and DCP=1."
+            )
         # The K3.1 key format, validated as KimiK3DSAIndexer selects it.
         self.indexer_uses_fp4 = kimi_k3_indexer_uses_fp4(self.vllm_config)
         self.slot_mapping_buffer = torch.zeros(
@@ -95,17 +94,11 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
-        slot_mapping = get_compressed_slot_mapping(
-            common_attn_metadata.num_actual_tokens,
-            common_attn_metadata.slot_mapping,
-            common_attn_metadata.query_start_loc,
-            common_attn_metadata.seq_lens,
-            common_attn_metadata.block_table_tensor,
+        slot_mapping = self._rebuild_slot_mapping(
+            common_attn_metadata,
             self.kv_cache_spec.block_size,
             compress_ratio=1,
             out=self.slot_mapping_buffer,
-            dcp_world_size=self.dcp_world_size,
-            cp_interleave=self.cp_kv_cache_interleave_size,
         )
         metadata = super().build(
             common_prefix_len,

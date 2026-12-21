@@ -1530,6 +1530,34 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         return chunks
 
+    def _rebuild_slot_mapping(
+        self,
+        metadata: CommonAttentionMetadata,
+        block_size: int,
+        compress_ratio: int,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        local_slots = metadata.slot_mapping
+        if metadata.pcp_partitioned:
+            # Gathered slots have an equally padded segment per PCP rank.
+            assert local_slots.numel() % self.pcp_world_size == 0
+            local_slots = local_slots.chunk(self.pcp_world_size)[self.pcp_rank]
+        slots = get_compressed_slot_mapping(
+            metadata.num_actual_tokens,
+            local_slots,
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            metadata.block_table_tensor,
+            block_size,
+            compress_ratio,
+            out=out,
+            dcp_world_size=self.dcp_world_size,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+        if metadata.pcp_partitioned:
+            return get_pcp_group().all_gather(out[: local_slots.numel()], dim=0)
+        return slots
+
     def build(
         self,
         common_prefix_len: int,
@@ -1547,34 +1575,12 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         compressed_slot_mapping = slot_mapping
         if self.compress_ratio > 1:
-            padded_num_tokens = num_tokens
-            local_slot_mapping = slot_mapping
-            if common_attn_metadata.pcp_partitioned:
-                # The gathered layout holds each rank's local tokens, padded, in
-                # rank order, so this rank's segment lines up with query_start_loc.
-                assert slot_mapping.shape[0] % self.pcp_world_size == 0
-                padded_num_tokens = slot_mapping.shape[0] // self.pcp_world_size
-                local_slot_mapping = slot_mapping[
-                    self.pcp_rank * padded_num_tokens : (self.pcp_rank + 1)
-                    * padded_num_tokens
-                ]
-            compressed_slot_mapping = get_compressed_slot_mapping(
-                num_tokens,
-                local_slot_mapping,
-                query_start_loc,
-                seq_lens,
-                block_table,
+            compressed_slot_mapping = self._rebuild_slot_mapping(
+                common_attn_metadata,
                 self.kv_cache_spec.num_states,
                 self.compress_ratio,
-                out=self.compressed_slot_mapping_buffer,
-                dcp_world_size=self.dcp_world_size,
-                cp_interleave=self.cp_kv_cache_interleave_size,
+                self.compressed_slot_mapping_buffer,
             )
-            if common_attn_metadata.pcp_partitioned:
-                compressed_slot_mapping = get_pcp_group().all_gather(
-                    self.compressed_slot_mapping_buffer[:padded_num_tokens],
-                    dim=0,
-                )
 
         # PCP decode sharding keeps a zero-token placeholder on ranks that own
         # no request in a step so collectives retain a uniform rank shape. Do
