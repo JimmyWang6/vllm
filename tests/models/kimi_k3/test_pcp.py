@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.utils import multi_gpu_test
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import (
     destroy_model_parallel,
@@ -192,3 +193,47 @@ def test_pcp_with_idle_rank(tmp_path, packed):
     torch.multiprocessing.spawn(
         _run_pcp, args=((tmp_path / "rdzv").as_uri(), packed), nprocs=2
     )
+
+
+def _capture_routed_output(model):
+    moe = model.language_model.model.layers[1].block_sparse_moe
+    # Equal projection halves and no shared contribution expose a dropped shard.
+    with torch.no_grad():
+        moe.shared_experts.down_proj.weight.zero_()
+        left, right = moe.routed_expert_up_proj.weight.chunk(2, dim=0)
+        right.copy_(left)
+    model.register_buffer("routed_output", None, persistent=False)
+
+    def capture(module, inputs, output):
+        model.routed_output = output.detach().clone()
+
+    moe.register_forward_hook(capture)
+
+
+def _check_routed_output(model):
+    left, right = model.routed_output.chunk(2, dim=-1)
+    return left.abs().amax().item(), (left - right).abs().amax().item()
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
+    with vllm_runner(
+        "vllm/Kimi-K3-8L-dummy",
+        hf_overrides={"text_config": {"num_experts": 32}},
+        trust_remote_code=True,
+        language_model_only=True,
+        load_format="dummy",
+        prefill_context_parallel_size=2,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_batched_tokens=2048,
+        max_num_seqs=2,
+        kernel_config={"enable_flashinfer_autotune": False, "enable_jit_warmup": False},
+    ) as runner:
+        runner.llm.apply_model(_capture_routed_output)
+        runner.generate_greedy([list(range(1000, 3048))], max_tokens=1)
+        for signal, error in runner.llm.apply_model(_check_routed_output):
+            assert signal > 0
+            assert error == 0
