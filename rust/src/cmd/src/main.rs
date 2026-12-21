@@ -3,6 +3,7 @@
 
 mod cli;
 mod dry_run;
+mod otel;
 
 use std::env;
 use std::ffi::OsStr;
@@ -181,7 +182,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             dry_run::report(outcome)
         }
         Command::Frontend(args) => {
-            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+            let config = args.into_config()?;
+            let _traces = otel::init(config.otlp_traces_endpoint.as_ref())?;
+            config.into_server(model_registry()).serve(shutdown_signal()).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
@@ -190,6 +193,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         Command::Serve(args) => {
             args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
             let registry = model_registry();
+            let _traces =
+                otel::init(args.runtime.otlp_traces_endpoint.as_ref().filter(|_| !args.headless))?;
             let server_config = args.to_server_config();
             if let Some(url) = &args.remote_generation_url {
                 // Generation runs on a remote gRPC endpoint: no Python engine to

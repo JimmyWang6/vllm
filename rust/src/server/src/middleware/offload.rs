@@ -4,9 +4,12 @@
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use axum::http::Request;
+use axum::http::{HeaderMap, Request};
 use axum::response::{IntoResponse, Response};
 use futures::future::BoxFuture;
+use opentelemetry::context::FutureExt as _;
+use opentelemetry::propagation::{Extractor, TextMapPropagator};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 use tower::Service;
@@ -85,7 +88,17 @@ where
         // HTTP responses, the response body is still polled on the HTTP runtime.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        let task = AbortOnDropHandle::new(self.state.request_runtime().spawn(inner.call(req)));
+        let runtime = self.state.request_runtime();
+        let task =
+            AbortOnDropHandle::new(if self.state.api_server_options.enable_request_tracing {
+                let parent = TraceContextPropagator::new().extract_with_context(
+                    &opentelemetry::Context::new(),
+                    &TraceHeaders(req.headers()),
+                );
+                runtime.spawn(inner.call(req).with_context(parent))
+            } else {
+                runtime.spawn(inner.call(req))
+            });
 
         Box::pin(async move {
             match task.await {
@@ -96,6 +109,18 @@ where
                 }
             }
         })
+    }
+}
+
+struct TraceHeaders<'a>(&'a HeaderMap);
+
+impl Extractor for TraceHeaders<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.to_str().ok()
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|name| name.as_str()).collect()
     }
 }
 

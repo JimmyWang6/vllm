@@ -24,6 +24,9 @@ use vllm_engine_core_client::test_utils::{
 use vllm_managed_engine::allocate_handshake_port;
 use zeromq::{SocketRecv as _, SocketSend as _, ZmqMessage};
 
+#[path = "remote_generation/request_tracing.rs"]
+mod request_tracing;
+
 fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Child> {
     Ok(Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
         .arg("serve")

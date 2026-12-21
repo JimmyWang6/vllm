@@ -115,3 +115,23 @@ fn dry_run_fails_on_broken_command_line() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn unsupported_otlp_protocol_is_rejected_only_with_an_endpoint() {
+    let model = model_without_tokenizer();
+    let mut args = json!({"model_tag": model.path(), "skip_tokenizer_init": true});
+    let verdict = |args: &Value| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
+            .args(["frontend", "--dry-run", "--args-json", &args.to_string()])
+            .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(verdict(&args)["supported"], true);
+    args["otlp_traces_endpoint"] = "collector:4317".into();
+    let rejected = verdict(&args);
+    assert_eq!(rejected["supported"], false);
+    assert!(rejected["reason"].as_str().unwrap().contains("http/protobuf"));
+}

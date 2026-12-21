@@ -168,6 +168,7 @@ pub struct EngineCoreLlm {
     client: EngineCoreClient,
     /// Facts from the engine-core startup handshake.
     info: LlmInfo,
+    trace_requests: bool,
     randomize_request_id: bool,
     stream_interval: NonZeroU32,
     stats_logger: Option<StatsLogger>,
@@ -217,6 +218,7 @@ impl EngineCoreLlm {
         Self {
             client,
             info,
+            trace_requests: false,
             randomize_request_id: true,
             stream_interval: NonZeroU32::MIN,
             stats_logger: None,
@@ -225,6 +227,12 @@ impl EngineCoreLlm {
             mm_handouts: None,
             request_metric_handles,
         }
+    }
+
+    /// Capture the caller's trace context at submission for completed request spans.
+    pub fn with_request_tracing(mut self, enabled: bool) -> Self {
+        self.trace_requests = enabled;
+        self
     }
 
     /// Enable periodic stats logging at the given interval, or disable it with
@@ -411,6 +419,9 @@ impl EngineCoreLlm {
         parallel_sampling: Option<Arc<ParallelSamplingStats>>,
         admission: AdmissionGuard,
     ) -> Result<GenerateOutputStream> {
+        let trace = self
+            .trace_requests
+            .then(|| request_metrics::RequestTrace::capture(&engine_request));
         let arrival_time = engine_request.arrival_time;
         let max_tokens_param = (engine_request.sampling_params.as_ref()).map(|p| p.max_tokens);
         let prompt_len = prompt_token_ids.len() as u32;
@@ -421,6 +432,7 @@ impl EngineCoreLlm {
 
         let request_metrics = RequestMetricsTracker::new(
             self.request_metric_handles(stream.engine_index()),
+            trace,
             arrival_time,
             prompt_len,
             max_tokens_param,
@@ -445,6 +457,9 @@ impl EngineCoreLlm {
             .external_req_id
             .clone()
             .expect("prepare always sets external_req_id");
+        let trace = self
+            .trace_requests
+            .then(|| request_metrics::RequestTrace::capture(&engine_request));
         let arrival_time = engine_request.arrival_time;
         let prompt_len = prepared.prompt_token_ids.len() as u32;
         let admission = (self.admission).admit(1, prompt_len.into())?.pop();
@@ -454,6 +469,7 @@ impl EngineCoreLlm {
 
         let request_metrics = RequestMetricsTracker::new(
             self.request_metric_handles(stream.engine_index()),
+            trace,
             arrival_time,
             prompt_len,
             None,

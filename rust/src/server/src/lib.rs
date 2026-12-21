@@ -337,6 +337,7 @@ async fn connect_engine_core(
     }
 
     let llm = EngineCoreLlm::new(client)
+        .with_request_tracing(config.api_server_options.enable_request_tracing)
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)

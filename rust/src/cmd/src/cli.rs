@@ -62,6 +62,7 @@ use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
 use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
+use crate::otel::OtlpEndpoint;
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -702,6 +703,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub enable_prompt_tokens_details: bool,
 
+    /// Plaintext OTLP gRPC endpoint for completed request spans. With remote
+    /// generation, configure tracing on the worker that drives engine-core.
+    #[arg(long)]
+    #[serde(default)]
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
+
     /// Include per-request timing metrics in API responses.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
@@ -1015,6 +1022,7 @@ pub struct SharedRuntimeArgs {
 /// The server and engine-core settings of one Rust frontend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendConfig {
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
     pub server: ServerConfig,
     pub engine_core: EngineCoreConfig,
 }
@@ -1271,6 +1279,7 @@ impl SharedRuntimeArgs {
             },
             enable_prompt_tokens_details: self.enable_prompt_tokens_details,
             default_return_tokens_as_token_ids: self.return_tokens_as_token_ids,
+            enable_request_tracing: self.otlp_traces_endpoint.is_some(),
             enable_per_request_metrics: self.enable_per_request_metrics,
             force_include_usage: self.enable_force_include_usage,
             enable_request_id_headers: self.enable_request_id_headers,
@@ -1599,6 +1608,7 @@ impl FrontendArgs {
         // adopted.
         let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
         Ok(FrontendConfig {
+            otlp_traces_endpoint: runtime.otlp_traces_endpoint.clone(),
             server: runtime.server_config(
                 HttpListenerMode::InheritedFd {
                     fd: inherited(self.listen_fd),
@@ -1649,7 +1659,7 @@ pub struct ServeArgs {
     pub grpc_port: Option<u16>,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
     /// `--max-model-len` to the worker's effective context limit.
-    #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
+    #[arg(long, requires = "max_model_len", conflicts_with_all = ["headless", "otlp_traces_endpoint"])]
     pub remote_generation_url: Option<String>,
 
     /// Flag to print debug information about CLI argument parsing and exit.
@@ -1799,6 +1809,12 @@ impl ServeArgs {
 
         let mut managed_engine = self.managed_engine.clone();
         managed_engine.python_args.extend(self.runtime.model_args().python_args());
+        if let Some(endpoint) = &self.runtime.otlp_traces_endpoint {
+            managed_engine.python_args.extend([
+                "--otlp-traces-endpoint".to_string(),
+                endpoint.as_str().to_string(),
+            ]);
+        }
         if let Some(logging_config) = self.logging.logging_config_json() {
             managed_engine
                 .python_args

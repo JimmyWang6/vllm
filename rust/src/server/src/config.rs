@@ -98,6 +98,8 @@ pub struct ApiServerOptions {
     /// Format logprob tokens as `token_id:{id}` unless the request sets
     /// `return_tokens_as_token_ids` itself.
     pub default_return_tokens_as_token_ids: bool,
+    /// Extract W3C trace context and emit an OTLP span per finished request.
+    pub enable_request_tracing: bool,
     /// Include request timing metrics in OpenAI chat and completion responses.
     pub enable_per_request_metrics: bool,
     /// Stream usage on every chat and completions request, as if it set

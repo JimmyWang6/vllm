@@ -68,6 +68,7 @@ fn frontend_config(
     topology: &DataParallelTopology,
 ) -> FrontendConfig {
     FrontendConfig {
+        otlp_traces_endpoint: args.runtime.otlp_traces_endpoint.clone(),
         server: args.to_server_config(),
         engine_core: args.to_engine_core_config(handshake_address, topology),
     }
@@ -88,6 +89,23 @@ fn remote_generation_requires_the_worker_context_limit() {
         clap::error::ErrorKind::MissingRequiredArgument
     );
     assert!(error.to_string().contains("--max-model-len"));
+}
+
+#[test]
+fn remote_generation_requires_tracing_on_the_worker() {
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "org/model",
+        "--remote-generation-url",
+        "http://worker:50051",
+        "--max-model-len",
+        "1024",
+        "--otlp-traces-endpoint",
+        "collector:4317",
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
 #[test]
@@ -488,6 +506,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         enable_log_deltas: true,
                         max_log_len: None,
                         enable_prompt_tokens_details: false,
+                        otlp_traces_endpoint: None,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
                         enable_request_id_headers: false,
@@ -1118,6 +1137,45 @@ fn serve_args_forward_disable_log_stats_to_managed_engine() {
         ]
     "#]]
     .assert_debug_eq(&config.python_args);
+}
+
+#[test]
+fn otlp_endpoint_reaches_both_frontends_and_the_managed_engine() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--otlp-traces-endpoint",
+        "collector:4317",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let engine =
+        args.to_managed_engine_config(5555, &topology(&args), None, None, &crate::model_registry());
+    assert!(
+        engine
+            .python_args
+            .windows(2)
+            .any(|pair| pair == ["--otlp-traces-endpoint", "http://collector:4317"])
+    );
+
+    let config = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--dry-run",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","otlp_traces_endpoint":"http://collector:4317"}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+    assert!(config.server.api_server_options.enable_request_tracing);
+    assert_eq!(
+        config.otlp_traces_endpoint,
+        args.runtime.otlp_traces_endpoint
+    );
 }
 
 #[test]
@@ -4464,6 +4522,7 @@ fn serve_args_accept_handshake_aliases() {
                         enable_log_deltas: true,
                         max_log_len: None,
                         enable_prompt_tokens_details: false,
+                        otlp_traces_endpoint: None,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
                         enable_request_id_headers: false,
@@ -4805,6 +4864,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
 
     expect![[r#"
         FrontendConfig {
+            otlp_traces_endpoint: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
@@ -4852,6 +4912,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,
@@ -4972,6 +5033,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
 
     expect![[r#"
         FrontendConfig {
+            otlp_traces_endpoint: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
@@ -5019,6 +5081,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,
@@ -5246,6 +5309,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
 
     expect![[r#"
         FrontendConfig {
+            otlp_traces_endpoint: None,
             server: ServerConfig {
                 model: "Qwen/Qwen3-0.6B",
                 revision: None,
@@ -5292,6 +5356,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     },
                     enable_prompt_tokens_details: false,
                     default_return_tokens_as_token_ids: false,
+                    enable_request_tracing: false,
                     enable_per_request_metrics: false,
                     force_include_usage: false,
                     enable_request_id_headers: false,
