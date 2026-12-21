@@ -29,8 +29,8 @@ K3 specifics: optional rotary embedding (disabled for the target model's NoPE
 layers, enabled for DSpark) and an optional sigmoid output gate (`g_proj`,
 merged into `fused_qkv_a_g_proj` when the q-LoRA front-end is present).
 
-Out of scope (extension points, not wired here): prefill context parallelism
-(PCP), sparse/indexer MLA, and the ROCm/aiter fp8/fp4 BMM fast paths.
+PCP gathers the NoPE latent before the fused epilogues so earlier chunks
+owned by other ranks are visible to each local prefill row.
 """
 
 import math
@@ -106,8 +106,10 @@ from vllm.v1.attention.backend import (
     MLAAttentionImpl,
 )
 from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.pcp import maybe_gather_mla_latent_cache_inputs
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -378,13 +380,13 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
-        assert parallel_config.prefill_context_parallel_size == 1 or model_tag in (
-            "dflash_head",
-            "dspark_head",
-        ), (
-            "Kimi-K3 MultiHeadLatentAttention does not support prefill context "
-            "parallelism."
-        )
+        self.pcp_shard_decode_requests = parallel_config.pcp_shard_decode_requests
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and use_rope
+            and model_tag not in ("dflash_head", "dspark_head")
+        ):
+            raise NotImplementedError("Kimi-K3 PCP requires NoPE MLA.")
         self.dcp_world_size = parallel_config.decode_context_parallel_size
         if (
             parallel_config.prefill_context_parallel_size > 1
@@ -680,15 +682,34 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         attn_metadata = cast(
             "MLACommonMetadata", attn_metadata_by_layer[self.layer_name]
         )
-        assert not attn_metadata.pcp_partitioned, (
-            "Kimi-K3 MultiHeadLatentAttention does not support PCP-partitioned "
-            "forwards."
-        )
 
         num_actual_toks = attn_metadata.num_actual_tokens
         slot_mapping_by_layer = forward_context.slot_mapping
         assert isinstance(slot_mapping_by_layer, dict)
         slot_mapping = slot_mapping_by_layer[self.layer_name]
+        if attn_metadata.pcp_partitioned:
+            assert self.rotary_emb is None
+            # Every rank participates, including those with only padding.
+            cache_kv, cache_pe, slots = maybe_gather_mla_latent_cache_inputs(
+                kv_c_normed,
+                k_pe,
+                slot_mapping,
+                attn_metadata.num_decode_tokens,
+                True,
+                self.pcp_shard_decode_requests,
+            )
+            assert slots is not None
+            self.impl.do_kv_cache_update(
+                cache_kv,
+                cache_pe,
+                self.kv_cache,
+                slots,
+                self.kv_cache_dtype,
+                self._k_scale,
+            )
+            # The fused epilogues still produce Q/K/V but must skip cache writes.
+            slot_mapping = slot_mapping.new_full((num_actual_toks,), PAD_SLOT_ID)
+            attn_out[num_actual_toks:].zero_()
 
         q = q[:num_actual_toks]
         kv_c_normed = kv_c_normed[:num_actual_toks]
@@ -709,9 +730,6 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         # fp8_ds_mla / nvfp4), so there is no dense-MHA (forward_mha) fallback.
         num_mqa_tokens = attn_metadata.num_decode_tokens
         num_mha_tokens = q.size(0) - num_mqa_tokens
-
-        # Both the prefill and decode fused epilogues write their own cache
-        # slice, so there is no separate do_kv_cache_update.
 
         # ---- Prefill: fused key-concat + cache-insert + attention ----
         if num_mha_tokens > 0:

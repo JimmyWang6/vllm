@@ -28,6 +28,22 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class PCPTokenLayout:
+    """Map between padded rank-major tokens and unpadded request order."""
+
+    restore_idx: torch.Tensor
+    padded_gather_idx: torch.Tensor
+
+    def gather(self, local: torch.Tensor) -> torch.Tensor:
+        gathered = get_pcp_group().all_gather(local, dim=0)
+        return gathered.index_select(0, self.restore_idx)
+
+    def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
+        padded = partial.index_select(0, self.padded_gather_idx)
+        return get_pcp_group().reduce_scatter(padded, dim=0)
+
+
+@dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
     """Per-step metadata of a PCP-partitioned batch.
 
@@ -45,6 +61,8 @@ class PCPBatchMetadata:
     global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    global_batch: InputBatch | None = None
+    token_layout: PCPTokenLayout | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +80,8 @@ class PCPManager:
     """MRV2 PC batch manager.
 
     The model runner keeps the global scheduled batch. This manager rewrites only
-    the per-step InputBatch into rank-local DualChunkSwap rows and keeps the
-    global-batch view private to restore to the global batch shape before
-    sampling/postprocess.
+    the per-step InputBatch into rank-local DualChunkSwap rows and retains
+    the global order for recurrent layers and sampling.
     """
 
     def __init__(
@@ -671,6 +688,7 @@ class PCPManager:
                 real_dcp_local_seq_lens_cpu_upper_bound
             )
 
+        assert self._hidden_restore_idx is not None
         # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
@@ -688,6 +706,10 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
+                global_batch=global_batch,
+                token_layout=PCPTokenLayout(
+                    self._hidden_restore_idx, self._padded_gather_idx
+                ),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np

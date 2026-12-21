@@ -253,6 +253,17 @@ def apply_flattened(
     return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
 
 
+def _resolve_tp_shard(
+    disable_tp: bool, tp_rank: int | None, tp_size: int | None
+) -> tuple[int, int]:
+    if disable_tp:
+        return 0, 1
+    return (
+        tp_rank if tp_rank is not None else get_tensor_model_parallel_rank(),
+        tp_size if tp_size is not None else get_tensor_model_parallel_world_size(),
+    )
+
+
 class LinearBase(PluggableLayer):
     """Base linear layer.
 
@@ -307,17 +318,7 @@ class LinearBase(PluggableLayer):
             raise ValueError("All linear layers should support quant method.")
         self.return_bias = return_bias
         self.disable_tp = disable_tp
-        if disable_tp:
-            self.tp_rank, self.tp_size = 0, 1
-        else:
-            self.tp_rank = (
-                tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
-            )
-            self.tp_size = (
-                tp_size
-                if tp_size is not None
-                else get_tensor_model_parallel_world_size()
-            )
+        self.tp_rank, self.tp_size = _resolve_tp_shard(disable_tp, tp_rank, tp_size)
 
     def update_param_tp_status(self):
         # Single source of truth for a parameter's TP state. BasevLLMParameter
@@ -493,17 +494,7 @@ class ColumnParallelLinear(LinearBase):
         tp_size: int | None = None,
     ):
         # Divide the weight matrix along the last dimension.
-        if disable_tp:
-            self.tp_rank, self.tp_size = 0, 1
-        else:
-            self.tp_rank = (
-                tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
-            )
-            self.tp_size = (
-                tp_size
-                if tp_size is not None
-                else get_tensor_model_parallel_world_size()
-            )
+        self.tp_rank, self.tp_size = _resolve_tp_shard(disable_tp, tp_rank, tp_size)
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
         self.output_partition_sizes = [self.output_size_per_partition]
@@ -793,11 +784,12 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
         padding_size: int = 0,
     ):
         self.padding_size = padding_size
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        self.tp_rank, self.tp_size = _resolve_tp_shard(disable_tp, tp_rank, tp_size)
         self.output_sizes = output_sizes
         if padding_size:
             self.output_sizes = output_sizes + [padding_size * self.tp_size]
@@ -815,6 +807,8 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1770,10 +1764,11 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_rank: int | None = None,
+        tp_size: int | None = None,
     ):
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        self.tp_rank, self.tp_size = _resolve_tp_shard(disable_tp, tp_rank, tp_size)
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1788,6 +1783,8 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
 
         self.input_is_parallel = input_is_parallel
