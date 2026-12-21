@@ -62,6 +62,7 @@ use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
 use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
+use crate::otel::OtlpEndpoint;
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -702,6 +703,11 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub enable_prompt_tokens_details: bool,
 
+    /// OTLP gRPC endpoint for the trace exporter. Request spans are not yet emitted.
+    #[arg(long)]
+    #[serde(default)]
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
+
     /// Include per-request timing metrics in API responses.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
@@ -1015,6 +1021,7 @@ pub struct SharedRuntimeArgs {
 /// The server and engine-core settings of one Rust frontend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendConfig {
+    pub otlp_traces_endpoint: Option<OtlpEndpoint>,
     pub server: ServerConfig,
     pub engine_core: EngineCoreConfig,
 }
@@ -1599,6 +1606,7 @@ impl FrontendArgs {
         // adopted.
         let inherited = |fd: Option<i32>| fd.unwrap_or(-1);
         Ok(FrontendConfig {
+            otlp_traces_endpoint: runtime.otlp_traces_endpoint.clone(),
             server: runtime.server_config(
                 HttpListenerMode::InheritedFd {
                     fd: inherited(self.listen_fd),
@@ -1799,6 +1807,12 @@ impl ServeArgs {
 
         let mut managed_engine = self.managed_engine.clone();
         managed_engine.python_args.extend(self.runtime.model_args().python_args());
+        if let Some(endpoint) = &self.runtime.otlp_traces_endpoint {
+            managed_engine.python_args.extend([
+                "--otlp-traces-endpoint".to_string(),
+                endpoint.as_str().to_string(),
+            ]);
+        }
         if let Some(logging_config) = self.logging.logging_config_json() {
             managed_engine
                 .python_args

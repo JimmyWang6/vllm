@@ -180,6 +180,9 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
     `VLLM_USE_RUST_FRONTEND=0`."""
     from vllm.plugins import DEFAULT_PLUGINS_GROUP
 
+    # Keep request spans on Python until the Rust frontend emits them.
+    if args.otlp_traces_endpoint is not None:
+        return "otlp-traces-endpoint"
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
     if hooks := _overridden_platform_hooks():

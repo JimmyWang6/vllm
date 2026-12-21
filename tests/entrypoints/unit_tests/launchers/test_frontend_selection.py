@@ -96,6 +96,13 @@ def stub(monkeypatch):
         # Forced Rust skips rule 3 and the dry run, whose checks the real start
         # repeats.
         ("1", [], TEXT, "unreached", FrontendDecision("rust", "forced")),
+        (
+            "1",
+            ["--otlp-traces-endpoint", "localhost:4317"],
+            TEXT,
+            "unreached",
+            FrontendDecision("rust", "forced"),
+        ),
         ("1", [], MULTIMODAL, "unreached", FrontendDecision("rust", "forced")),
         # Forced Rust states no reason, even for an input that requires it.
         (
@@ -138,6 +145,13 @@ def stub(monkeypatch):
             FrontendDecision("python", "auto", "transcription-model"),
         ),
         # Rule 3: the rollout scope.
+        (
+            "auto",
+            ["--otlp-traces-endpoint", "localhost:4317"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "otlp-traces-endpoint"),
+        ),
         (
             "auto",
             [],
