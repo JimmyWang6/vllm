@@ -34,6 +34,7 @@ owned by other ranks are visible to each local prefill row.
 """
 
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -957,10 +958,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         kv_b_proj_input_dtype = _get_kv_b_proj_input_dtype(self.kv_b_proj, fp8_prefill)
 
         def run_chunk(
-            chunk, out: torch.Tensor | None = None
+            chunk, out: torch.Tensor | None = None, *, shared_prefix: int = 0
         ) -> tuple[torch.Tensor, torch.Tensor]:
             self._gather_context_latent(chunk, kv_cache, prefill, fp8_prefill)
-            gathered = workspace[: chunk.num_context_tokens]
+            gathered = workspace[shared_prefix : chunk.num_context_tokens]
             kv_c_normed = gathered[..., : self.kv_lora_rank]
             if kv_b_proj_input_dtype is not None:
                 kv_c_normed = kv_c_normed.to(kv_b_proj_input_dtype)
@@ -977,6 +978,31 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                     [self.qk_nope_head_dim, self.v_head_dim], dim=-1
                 )
                 k = fused_mla_kv_concat(k_nope, k_pe)
+            if shared_prefix:
+                # Both PCP rows read the same request from offset zero. Only
+                # the longer history needs projection, but visibility differs.
+                outputs, lses = [], []
+                for i, query in enumerate(q.chunk(2)):
+                    length = chunked_context.context_lens_list[i]
+                    cu_k = (
+                        chunk.cu_seq_lens[:2]
+                        if i == 0
+                        else chunk.cu_seq_lens[1:] - shared_prefix
+                    )
+                    output, lse = prefill_backend.run_prefill_context_chunk(
+                        chunk=replace(
+                            chunk,
+                            query_start_loc=chunk.query_start_loc[:2],
+                            cu_seq_lens=cu_k,
+                            max_seq_len=length,
+                        ),
+                        q=query,
+                        k=k[:length],
+                        v=v[:length],
+                    )
+                    outputs.append(output)
+                    lses.append(lse)
+                return torch.cat(outputs), torch.cat(lses, dim=-1)
             attn_output, attn_lse = prefill_backend.run_prefill_context_chunk(
                 chunk=chunk, q=q[chunk.token_slice], k=k, v=v, out=out
             )
@@ -988,9 +1014,25 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         chunks = chunked_context.chunks
         if len(chunks) == 1 and not chunked_context.empty_token_slices:
+            chunk = chunks[0]
+            lens = chunked_context.context_lens_list
+            ids = prefill.req_idx
+            if (
+                ids is not None
+                and attn_metadata.pcp_partitioned
+                and attn_metadata.num_decodes == 0
+                and len(ids) == len(lens) == 2
+                and ids[0] == ids[1] >= 0
+                and 0 < lens[0] <= lens[1]
+                and q.shape[0] == 2 * chunk.max_query_len
+                and q.dtype == kv_cache.dtype == torch.bfloat16
+                and prefill_backend.get_name() == "FLASH_ATTN"
+                and isinstance(self.kv_b_proj.quant_method, UnquantizedLinearMethod)
+            ):
+                return run_chunk(chunk, shared_prefix=lens[0])
             # One chunk covering every prefill token: its partial *is* the context
             # partial, so it needs neither an accumulator nor a copy.
-            return run_chunk(chunks[0])
+            return run_chunk(chunk)
 
         # A backend honoring `out` writes each chunk's partial straight into the
         # accumulator, so the per-chunk output copy disappears -- and because that

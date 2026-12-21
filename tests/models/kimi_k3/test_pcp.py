@@ -215,9 +215,8 @@ def _check_routed_output(model):
     return left.abs().amax().item(), (left - right).abs().amax().item()
 
 
-@multi_gpu_test(num_gpus=2)
-def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
-    with vllm_runner(
+def _pcp_runner(vllm_runner, **kwargs):
+    return vllm_runner(
         "vllm/Kimi-K3-8L-dummy",
         hf_overrides={"text_config": {"num_experts": 32}},
         trust_remote_code=True,
@@ -231,9 +230,45 @@ def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
         max_num_batched_tokens=2048,
         max_num_seqs=2,
         kernel_config={"enable_flashinfer_autotune": False, "enable_jit_warmup": False},
-    ) as runner:
+        **kwargs,
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
+    with _pcp_runner(vllm_runner) as runner:
         runner.llm.apply_model(_capture_routed_output)
         runner.generate_greedy([list(range(1000, 3048))], max_tokens=1)
         for signal, error in runner.llm.apply_model(_check_routed_output):
             assert signal > 0
             assert error == 0
+
+
+def _record_mla_rows(model):
+    mla = model.language_model.model.layers[3].self_attn
+    model.projected_rows = []
+
+    def record(module, inputs):
+        model.projected_rows.append(inputs[0].shape[0])
+
+    mla.kv_b_proj.register_forward_pre_hook(record)
+
+
+def _last_mla_rows(model):
+    return model.projected_rows[-1]
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_projects_shared_mla_history_once(vllm_runner, enable_pickle):
+    with _pcp_runner(
+        vllm_runner, attention_config={"mla_prefill_backend": "FLASH_ATTN"}
+    ) as runner:
+        runner.llm.apply_model(_record_mla_rows)
+        runner.generate_greedy([list(range(1000, 4072))], max_tokens=1)
+        # The second step splits 1024 tokens into four 256-token chunks.
+        # Ranks own chunks (0, 3) and (1, 2) after a 2048-token prefix.
+        assert sorted(runner.llm.apply_model(_last_mla_rows)) == [2560, 2816]
+
+        # A shorter last chunk leaves rank 0 on the original two-row path.
+        runner.generate_greedy([list(range(1000, 4071))], max_tokens=1)
+        assert sorted(runner.llm.apply_model(_last_mla_rows)) == [2560, 2048 + 2816]
