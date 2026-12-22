@@ -2220,6 +2220,7 @@ class MLACommonPrefillMetadata:
     prefill_backend: MLAPrefillBackend | None = None
     query_lens_cpu: torch.Tensor | None = None
     topk_mask_workspace: torch.Tensor | None = None
+    req_idx: np.ndarray | None = None
 
 
 @dataclass
@@ -3120,6 +3121,12 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
                 q_data_type=self.q_data_type,
                 prefill_backend=self._prefill_backend,
                 query_lens_cpu=prefill_query_lens_cpu,
+                req_idx=(
+                    common_attn_metadata.req_idx[reqs_start:num_reqs]
+                    if common_attn_metadata.pcp_partitioned
+                    and common_attn_metadata.req_idx is not None
+                    else None
+                ),
             )
 
             self._prefill_backend.prepare_metadata(prefill_metadata)

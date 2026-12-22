@@ -12,6 +12,9 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
+from vllm.model_executor.layers.attention.mla_attention import (
+    build_mla_chunked_context_metadata,
+)
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.models.kimi_k3.nvidia.kda import (
     _head_weight_loader,
@@ -215,9 +218,8 @@ def _check_routed_output(model):
     return left.abs().amax().item(), (left - right).abs().amax().item()
 
 
-@multi_gpu_test(num_gpus=2)
-def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
-    with vllm_runner(
+def _pcp_runner(vllm_runner, max_model_len=4096, **kwargs):
+    return vllm_runner(
         "vllm/Kimi-K3-8L-dummy",
         hf_overrides={"text_config": {"num_experts": 32}},
         trust_remote_code=True,
@@ -227,13 +229,101 @@ def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
         enforce_eager=True,
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
-        max_model_len=4096,
+        max_model_len=max_model_len,
         max_num_batched_tokens=2048,
         max_num_seqs=2,
         kernel_config={"enable_flashinfer_autotune": False, "enable_jit_warmup": False},
-    ) as runner:
+        **kwargs,
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_prefill_projects_all_moe_columns(vllm_runner, enable_pickle):
+    with _pcp_runner(vllm_runner) as runner:
         runner.llm.apply_model(_capture_routed_output)
         runner.generate_greedy([list(range(1000, 3048))], max_tokens=1)
         for signal, error in runner.llm.apply_model(_check_routed_output):
             assert signal > 0
             assert error == 0
+
+
+def _record_mla_rows(model):
+    mla = model.language_model.model.layers[3].self_attn
+    model.projected_rows = []
+
+    def record(module, inputs):
+        model.projected_rows.append(inputs[0].shape[0])
+
+    mla.kv_b_proj.register_forward_pre_hook(record)
+
+
+def _last_mla_rows(model):
+    return model.projected_rows[-1]
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_projects_shared_mla_history_once(vllm_runner, enable_pickle):
+    with _pcp_runner(
+        vllm_runner, attention_config={"mla_prefill_backend": "FLASH_ATTN"}
+    ) as runner:
+        runner.llm.apply_model(_record_mla_rows)
+        runner.generate_greedy([list(range(1000, 4072))], max_tokens=1)
+        # The second step splits 1024 tokens into four 256-token chunks.
+        # Ranks own chunks (0, 3) and (1, 2) after a 2048-token prefix.
+        assert sorted(runner.llm.apply_model(_last_mla_rows)) == [2560, 2816]
+
+        # A shorter last chunk leaves rank 0 on the original two-row path.
+        runner.generate_greedy([list(range(1000, 4071))], max_tokens=1)
+        assert sorted(runner.llm.apply_model(_last_mla_rows)) == [2560, 2048 + 2816]
+
+
+@multi_gpu_test(num_gpus=2)
+def test_pcp_reuses_mla_history_across_workspace_chunks(vllm_runner, enable_pickle):
+    with _pcp_runner(
+        vllm_runner,
+        max_model_len=53248,
+        attention_config={"mla_prefill_backend": "FLASH_ATTN"},
+    ) as runner:
+        runner.llm.apply_model(_record_mla_rows)
+        # Each 48K history fits the workspace separately, but not packed together.
+        prefix = 48 * 1024
+        runner.generate_greedy([list(range(1000, 1000 + prefix + 2048))], max_tokens=1)
+        assert sorted(runner.llm.apply_model(_last_mla_rows)) == [
+            prefix + 1024,
+            prefix + 1536,
+        ]
+
+
+@pytest.mark.parametrize("lengths", [(32, 40), (64, 72), (80, 96), (125, 130)])
+def test_pcp_projection_preserves_attention_splits(lengths):
+    from vllm.models.kimi_k3.nvidia.mla import _pcp_projection_windows
+
+    context = build_mla_chunked_context_metadata(
+        context_lens_cpu=torch.tensor(lengths, dtype=torch.int32),
+        prefill_query_start_loc_cpu=torch.tensor([0, 4, 8], dtype=torch.int32),
+        chunked_prefill_workspace=torch.empty(64, 1),
+        chunked_prefill_workspace_size=64,
+        block_size=16,
+        align_chunk_to_block=True,
+        device=torch.device("cpu"),
+        dcp_world_size=1,
+        dcp_local_block_size=1,
+        dcp_virtual_block_size=1,
+    )
+    assert context is not None
+    expected = [[], []]
+    for chunk in context.chunks:
+        for i, length in enumerate(chunk.seq_lens.tolist()):
+            start = int(chunk.starts[i])
+            expected[chunk.request_slice.start + i].append((start, start + length))
+
+    actual = [[], []]
+    projected = 0
+    for start, stop, spans in _pcp_projection_windows(context):
+        assert 0 < stop - start <= 64
+        projected += stop - start
+        for left, row, right in spans:
+            assert start <= left < right <= stop
+            actual[row].append((left, right))
+    assert actual == expected
+    assert projected < sum(lengths)
