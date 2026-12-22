@@ -478,6 +478,96 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+@pytest.fixture
+def recording_tiers(manager_lock):
+    class RecordingPrimary(CPUPrimaryTierOffloadingManager):
+        def lookup(self, keys, req_context, **kwargs):
+            primary_batches.append(list(keys))
+            return super().lookup(keys, req_context, **kwargs)
+
+    class RecordingTier(MetricsSecondaryTierManager):
+        def __init__(self, name):
+            super().__init__(spec, parent_ctx, name)
+            self.batches: list[list[OffloadKey]] = []
+            self.answers: dict[OffloadKey, LookupResult] = {}
+
+        def lookup(self, keys, req_context):
+            self.batches.append(list(keys))
+            return [self.answers.get(key, LookupResult.MISS) for key in keys]
+
+    class DiskTier(RecordingTier):
+        medium = Medium.STORAGE
+
+    primary_batches: list[list[OffloadKey]] = []
+    primary = RecordingPrimary(num_chunks=2, mmap_region=None)
+    spec = TieringOffloadingSpec(make_offloading_config())
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    first, second, peer = (
+        RecordingTier("first"),
+        DiskTier("second"),
+        RecordingTier("peer"),
+    )
+    manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
+    try:
+        yield manager, primary_batches, first, second, peer
+    finally:
+        manager.shutdown()
+
+
+def test_commit_batches_unresolved_keys_by_tier(recording_tiers):
+    manager, primary_batches, first, second, peer = recording_tiers
+    a, b = to_keys([1, 2])
+    first.answers = {a: LookupResult.RETRY, b: LookupResult.HIT}
+    second.answers = {a: LookupResult.HIT, b: LookupResult.HIT}
+    manager.on_new_request(_CTX)
+
+    plan = manager.commit_hits([a, b, a], [16, 32, 48], _CTX)
+
+    assert plan is not None and not plan.readable
+    assert plan.sources == {a: CacheHitSource.DISK, b: first.cache_hit_source}
+    assert primary_batches == [[a, b]]
+    assert first.batches == [[a, b]]
+    assert second.batches == [[a]]
+    assert not peer.batches
+
+
+def test_commit_batches_residents_once(recording_tiers):
+    manager, primary_batches, first, _, _ = recording_tiers
+    keys = to_keys([1, 2])
+    manager.on_new_request(_CTX)
+    assert manager.primary_tier.prepare_write(keys, {}, _CTX) is not None
+    manager.primary_tier.complete_write(keys, {}, _CTX, success=True)
+
+    plan = manager.commit_hits(keys, positions_for(keys), _CTX)
+
+    assert plan is not None and plan.readable
+    assert primary_batches == [keys]
+    assert not first.batches
+
+
+def test_claim_batches_in_key_order_and_excludes_peer(recording_tiers):
+    """With one free slot the first key wins even when found on a later tier."""
+    manager, primary_batches, first, second, peer = recording_tiers
+    resident, a, b, retry, missing = to_keys(range(5))
+    first.answers = {b: LookupResult.HIT, retry: LookupResult.RETRY}
+    second.answers = {a: LookupResult.HIT}
+    parent = manager._tier_parents[peer]
+    parent.on_new_request(_CTX)
+    assert manager.primary_tier.prepare_write([resident], {}, _CTX) is not None
+    manager.primary_tier.complete_write([resident], {}, _CTX, success=True)
+
+    claim = parent.claim_hits([resident, a, b, retry, missing, a], _CTX)
+
+    assert claim.job is not None and list(claim.job.keys) == [resident]
+    assert claim.pending_keys == [retry, a]
+    assert claim.rejected_keys == [b]
+    assert claim.missing_keys == [missing]
+    assert primary_batches == [[resident, a, b, retry, missing]]
+    assert first.batches == [[a, b, retry, missing]]
+    assert second.batches == [[a, retry, missing]]
+    assert not peer.batches
+
+
 def test_tier_requiring_pinned_memory_keeps_synchronous_setup():
     from vllm.platforms import current_platform
 
