@@ -9,6 +9,7 @@ longer needs an empty-span masking pass).
 """
 
 import warnings
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLACommonPrefillMetadata,
     accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
     init_mla_context_partial,
@@ -569,3 +571,69 @@ def test_chunked_context_metadata_owns_context_lengths():
     context_lens.zero_()
     assert metadata is not None
     assert metadata.context_lens.tolist() == [16, 32]
+
+
+@pytest.mark.parametrize("workspace", [32, 48, 64])
+def test_k3_shared_history_preserves_attention_and_suffix_boundaries(workspace):
+    from vllm.models.kimi_k3.nvidia.model_state import share_mla_prefix
+
+    context = build_chunked_context([32, 32], [5, 7], workspace)
+    assert context is not None
+    rows = [array("i", [4, 2, 6]), array("i", [4, 2, 3])]
+    prefill = MLACommonPrefillMetadata(
+        block_table=torch.tensor(rows, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 5, 12], dtype=torch.int32),
+        max_query_len=7,
+        chunked_context=context,
+    )
+    assert sum(c.num_context_tokens for c in context.chunks) == 64
+    share_mla_prefix(prefill, rows, BLOCK_SIZE, 12)
+    (chunk,) = context.chunks
+    assert chunk.num_context_tokens == chunk.max_seq_len == 32
+    assert chunk.query_start_loc.tolist() == [0, 12]
+    assert chunk.cu_seq_lens.tolist() == [0, 32]
+    assert chunk.max_query_len == 12
+    assert chunk.starts.tolist() == [0]
+    assert chunk.token_to_seq.tolist() == [0] * 32
+    assert prefill.query_start_loc.tolist() == [0, 5, 12]
+
+    gen = torch.Generator().manual_seed(42)
+    cache = torch.randn(7, BLOCK_SIZE, 8, generator=gen, dtype=torch.float64)
+    q = torch.randn(12, 4, generator=gen, dtype=torch.float64)
+
+    def attend(query, blocks):
+        k, v = cache[blocks].reshape(-1, 8).chunk(2, dim=1)
+        scores = query @ k.T / 2
+        return scores.softmax(-1) @ v, scores.logsumexp(-1)
+
+    table = prefill.block_table[:, :2]
+    expected = [attend(q[:5], table[0]), attend(q[5:], table[1])]
+    actual = attend(q[chunk.token_slice], table[chunk.request_slice])
+    for result, parts in zip(actual, zip(*expected)):
+        torch.testing.assert_close(result, torch.cat(parts), atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "lengths, second, workspace",
+    [
+        ([32, 32], [4, 7], 64),  # Same length and first block only.
+        ([32, 16], [4, 2], 64),
+        ([31, 31], [4, 2], 64),
+        ([32, 32], [4], 64),
+        ([32, 32], [4, 2], 16),  # Even one history spans chunks.
+    ],
+)
+def test_k3_unsafe_prefix_keeps_original_plan(lengths, second, workspace):
+    from vllm.models.kimi_k3.nvidia.model_state import share_mla_prefix
+
+    context = build_chunked_context(lengths, [5, 7], workspace)
+    assert context is not None
+    prefill = MLACommonPrefillMetadata(
+        block_table=torch.tensor([[4, 2], [4, second[-1]]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 5, 12], dtype=torch.int32),
+        max_query_len=7,
+        chunked_context=context,
+    )
+    original = context.chunks
+    share_mla_prefix(prefill, [array("i", [4, 2]), array("i", second)], BLOCK_SIZE, 12)
+    assert context.chunks is original
