@@ -1019,7 +1019,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         self._record_req_context(req_context)
 
-        primary_results = self._lookup_with_metrics(
+        primary_results = self._lookup_tier(
             self.primary_tier,
             self._metrics.primary_tier_label,
             keys,
@@ -1051,7 +1051,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
         return results
 
-    def _lookup_with_metrics(
+    def _lookup_tier(
         self,
         tier: CPUPrimaryTierOffloadingManager | SecondaryTierManager,
         label: TierLabel,
@@ -1097,7 +1097,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             tier_keys = [keys[idx] for idx in unresolved]
             if sources is None:
-                tier_results = self._lookup_with_metrics(
+                tier_results = self._lookup_tier(
                     tier,
                     self._metrics.tier_label(i),
                     tier_keys,
