@@ -1633,17 +1633,17 @@ class TieringOffloadingManager(OffloadingManager):
             while batch := list(islice(indices, size)):
                 yield from probe_batch(i, batch)
 
-        # Fail fast on a cold prefix. Bound how far a sparse downstream
-        # batch can pull ahead while waiting for enough upstream misses.
-        window = max(self.secondary_tiers[i].commit_batch_size for i in tiers)
-        size = 1
-        while batch := list(islice(misses, size)):
+        # Stop at the first key no tier can serve. Batching can probe past
+        # that key, so bound lookahead to the largest eligible batch.
+        window = min(
+            num_keys, max(self.secondary_tiers[i].commit_batch_size for i in tiers)
+        )
+        while batch := list(islice(misses, window)):
             pending: Iterator[int] = iter(batch)
             for i in tiers:
                 pending = unresolved(i, pending)
             if next(pending, None) is not None:
                 break
-            size = min(window, num_keys)
 
     def _locate(
         self,

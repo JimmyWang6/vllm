@@ -511,10 +511,11 @@ Set `batch.size` on each secondary tier to limit the number of keys per
 and defaults to `1` independently on each tier. For example, set
 `"batch.size": 16` in the `fs` entry and `"batch.size": 4` in the `obj` entry.
 
-The first primary miss is checked alone. Subsequent groups contain at most
-the largest batch size among eligible tiers. Each tier checks only keys the
-earlier tiers could not serve. Larger groups can reduce calls but may trigger
-extra I/O within the first failing group. Discovery and peer claims are unchanged.
+Batching starts with the first primary miss. Each group contains at most
+as many keys as the largest batch size among eligible tiers. Each tier checks
+only keys the earlier tiers could not serve. The commit stops when no tier
+can serve a key. Larger batches can reduce calls but may trigger extra I/O
+for later keys in that group. Discovery and peer claims are unchanged.
 
 The filesystem and object-store tiers can publish hash-only `BlockStored` KV events for blocks they successfully store. Both tiers use the coarse-grained wire medium value `STORAGE`; the medium does not distinguish filesystem from object-store storage. To recover location semantics, set the optional `locality` field (`LOCAL` / `REMOTE`) on the tier entry — that field, not the medium, tells consumers whether the tier's blocks are local to the publishing vLLM instance. Set `enable_kv_events: true` in the tier's entry to opt in; events are published only when KV cache events are also enabled globally via `--kv-events-config`.
 

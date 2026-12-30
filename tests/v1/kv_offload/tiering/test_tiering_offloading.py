@@ -529,18 +529,21 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
         manager.shutdown()
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1), (4, 2)])
+@pytest.mark.parametrize("commit_batch_sizes", [(1, 1), (2, 2)])
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
-def test_commit_stops_at_unavailable_first_key(recording_tiers, answer):
+def test_commit_stops_at_unavailable_first_key(
+    recording_tiers, answer, commit_batch_sizes
+):
     manager, primary, first, second, peer = recording_tiers
-    keys = to_keys([1, 2])
-    a, b = keys
+    keys = to_keys([1, 2, 3])
+    a, b, _ = keys
     first.answers = {a: answer, b: LookupResult.HIT}
     manager.on_new_request(_CTX)
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
     assert primary.batches == [keys]
-    assert first.batches == second.batches == peer.batches == [[a]]
+    assert first.batches == [keys[: commit_batch_sizes[0]]]
+    assert second.batches == peer.batches == [[a]]
 
 
 @pytest.mark.parametrize("recording_tiers", [6], indirect=True)
@@ -550,8 +553,8 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
     keys = to_keys(range(6))
     a, b, c, d, e, f = keys
     manager.on_new_request(_CTX)
-    first.answers = {a: LookupResult.HIT, c: LookupResult.HIT, d: LookupResult.RETRY}
-    second.answers = dict.fromkeys([b, d, e, f], LookupResult.HIT)
+    first.answers = {a: LookupResult.HIT, d: LookupResult.RETRY}
+    second.answers = dict.fromkeys([b, c, d, e, f], LookupResult.HIT)
 
     plan = manager.commit_hits(keys, positions_for(keys), _CTX)
 
@@ -559,11 +562,11 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
     assert plan.sources[d] == CacheHitSource.DISK
     assert primary.batches == [keys]
     if commit_batch_sizes == (4, 2):
-        assert first.batches == [[a], [b, c, d, e], [f]]
-        assert second.batches == [[b, d], [e], [f]]
+        assert first.batches == [[a, b, c, d], [e, f]]
+        assert second.batches == [[b, c], [d], [e, f]]
     else:
-        assert first.batches == [[a], [b, c], [d, e], [f]]
-        assert second.batches == [[b, d, e], [f]]
+        assert first.batches == [[a, b], [c, d], [e, f]]
+        assert second.batches == [[b, c, d], [e, f]]
     assert not peer.batches
 
 
@@ -572,13 +575,13 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
 def test_commit_stops_before_next_secondary_probe(recording_tiers):
     manager, _, first, second, peer = recording_tiers
     keys = to_keys(range(6))
-    a, b, c, d, e, _ = keys
+    a, b, c = keys[:3]
     manager.on_new_request(_CTX)
     first.answers = {a: LookupResult.HIT}
     second.answers = {b: LookupResult.HIT}
 
     assert manager.commit_hits(keys, positions_for(keys), _CTX) is None
-    assert first.batches == [[a], [b, c, d, e]]
+    assert first.batches == [keys[:4]]
     assert second.batches == [[b], [c]]
     assert peer.batches == [[c]]
     first.answers.clear()
