@@ -452,6 +452,15 @@ class _SecondaryTierFacingParent(ParentManager):
         self._m._ready_lookups.add(req_id)
 
 
+def validate_commit_batch_sizes(sizes: Sequence[int]) -> None:
+    for i, size in enumerate(sizes):
+        if type(size) is not int or size < 1:
+            raise ValueError(
+                f"secondary_tiers[{i}].batch.size must be a positive integer, "
+                f"got {size!r}"
+            )
+
+
 class TieringOffloadingManager(OffloadingManager):
     """Orchestrates multi-tier KV cache offloading.
 
@@ -474,6 +483,7 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
+        commit_batch_sizes: Sequence[int] | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -491,6 +501,8 @@ class TieringOffloadingManager(OffloadingManager):
                 state. The manager calls it at its poll safe points when a
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
+            commit_batch_sizes: Maximum keys per commit lookup, in secondary
+                tier order. Defaults to one key per tier.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -499,9 +511,19 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
-        self._batch_commits = any(
-            tier.commit_batch_size > 1 for tier in self.secondary_tiers
+        num_tiers = len(self.secondary_tiers)
+        self._commit_batch_sizes = (
+            (1,) * num_tiers
+            if commit_batch_sizes is None
+            else tuple(commit_batch_sizes)
         )
+        if len(self._commit_batch_sizes) != num_tiers:
+            raise ValueError(
+                "commit_batch_sizes must have one entry per secondary tier, "
+                f"got {len(self._commit_batch_sizes)} for {num_tiers} tiers"
+            )
+        validate_commit_batch_sizes(self._commit_batch_sizes)
+        self._batch_commits = any(size > 1 for size in self._commit_batch_sizes)
         self._offloading_parent = offloading_parent
         # Requests whose async probes resolved and that should be re-looked-up
         # at the next safe point. Filled by ParentManager.refresh_request from
@@ -1629,15 +1651,13 @@ class TieringOffloadingManager(OffloadingManager):
         """Pass only unresolved keys to the next tier, in request order."""
 
         def unresolved(i: int, indices: Iterator[int]) -> Iterator[int]:
-            size = min(self.secondary_tiers[i].commit_batch_size, num_keys)
+            size = min(self._commit_batch_sizes[i], num_keys)
             while batch := list(islice(indices, size)):
                 yield from probe_batch(i, batch)
 
         # Stop at the first key no tier can serve. Batching can probe past
         # that key, so bound lookahead to the largest eligible batch.
-        window = min(
-            num_keys, max(self.secondary_tiers[i].commit_batch_size for i in tiers)
-        )
+        window = min(num_keys, max(self._commit_batch_sizes[i] for i in tiers))
         while batch := list(islice(misses, window)):
             pending: Iterator[int] = iter(batch)
             for i in tiers:

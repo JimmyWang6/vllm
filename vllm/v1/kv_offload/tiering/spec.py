@@ -23,6 +23,8 @@ Configuration via kv_connector_extra_config:
       - module_path: (optional) Python import path to load 'type' from
         when it names an out-of-tree SecondaryTierManager not registered
         via SecondaryTierFactory.register_tier()
+      - batch.size: (optional) Maximum keys per commit lookup on this tier
+        (default: 1).
       - Additional tier-specific parameters are passed directly to the tier
         constructor. See each tier's documentation for supported parameters.
 
@@ -89,6 +91,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    validate_commit_batch_sizes,
 )
 
 logger = init_logger(__name__)
@@ -391,9 +394,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
 
         # Parse secondary tier configurations
-        self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
-        if not isinstance(self.secondary_tier_configs, list):
+        tier_configs = self.extra_config.get("secondary_tiers", [])
+        if not isinstance(tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
+        # Keep manager options out of tier constructors and the input intact.
+        self.secondary_tier_configs = [cfg.copy() for cfg in tier_configs]
+        self.commit_batch_sizes = tuple(
+            cfg.pop("batch.size", 1) for cfg in self.secondary_tier_configs
+        )
+        validate_commit_batch_sizes(self.commit_batch_sizes)
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
@@ -519,6 +528,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    commit_batch_sizes=self.commit_batch_sizes,
                 )
                 self._manager = tiering_manager
             except Exception:

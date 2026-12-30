@@ -479,9 +479,40 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
+def test_commit_batch_sizes_follow_tier_order():
+    tiers = [
+        {"type": "example", "batch.size": 16},
+        {"type": "example", "batch.size": 4},
+        {"type": "example"},
+    ]
+    spec = TieringOffloadingSpec(
+        make_offloading_config(extra_config={"secondary_tiers": tiers})
+    )
+
+    assert spec.commit_batch_sizes == (16, 4, 1)
+    assert spec.secondary_tier_configs == [{"type": "example"}] * 3
+    assert tiers[0]["batch.size"] == 16
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True, "2", None])
+def test_invalid_commit_batch_size(size):
+    config = make_offloading_config(
+        extra_config={"secondary_tiers": [{"type": "example", "batch.size": size}]}
+    )
+    with pytest.raises(ValueError, match=r"batch\.size must be a positive integer"):
+        TieringOffloadingSpec(config)
+
+
+def test_commit_batch_sizes_must_match_tier_count(manager_lock, request):
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=1, mmap_region=None)
+    request.addfinalizer(primary.shutdown)
+    with pytest.raises(ValueError, match="one entry per secondary tier"):
+        TieringOffloadingManager(manager_lock, primary, commit_batch_sizes=[1])
+
+
 @pytest.fixture
 def commit_batch_sizes():
-    return 1, 1
+    return None
 
 
 @pytest.fixture
@@ -521,15 +552,19 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
         DiskTier("second"),
         RecordingTier("peer"),
     )
-    first.commit_batch_size, second.commit_batch_size = commit_batch_sizes
-    manager = TieringOffloadingManager(manager_lock, primary, [first, second, peer])
+    manager = TieringOffloadingManager(
+        manager_lock,
+        primary,
+        [first, second, peer],
+        commit_batch_sizes=commit_batch_sizes,
+    )
     try:
         yield manager, primary, first, second, peer
     finally:
         manager.shutdown()
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1), (2, 2)])
+@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (2, 2, 1)])
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
 def test_commit_stops_at_unavailable_first_key(
     recording_tiers, answer, commit_batch_sizes
@@ -547,7 +582,7 @@ def test_commit_stops_at_unavailable_first_key(
 
 
 @pytest.mark.parametrize("recording_tiers", [6], indirect=True)
-@pytest.mark.parametrize("commit_batch_sizes", [(4, 2), (2, 4)])
+@pytest.mark.parametrize("commit_batch_sizes", [(4, 2, 1), (2, 4, 1)])
 def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_sizes):
     manager, primary, first, second, peer = recording_tiers
     keys = to_keys(range(6))
@@ -561,7 +596,7 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
     assert plan is not None and not plan.readable
     assert plan.sources[d] == CacheHitSource.DISK
     assert primary.batches == [keys]
-    if commit_batch_sizes == (4, 2):
+    if commit_batch_sizes == (4, 2, 1):
         assert first.batches == [[a, b, c, d], [e, f]]
         assert second.batches == [[b, c], [d], [e, f]]
     else:
@@ -570,8 +605,25 @@ def test_commit_batches_each_tier_independently(recording_tiers, commit_batch_si
     assert not peer.batches
 
 
+@pytest.mark.parametrize("commit_batch_sizes", [(1, 4, 2)])
+def test_commit_uses_original_tier_index_after_filtering(recording_tiers):
+    manager, _, first, disk, peer = recording_tiers
+    ctx = ReqContext(
+        req_id="filtered",
+        load_tier_filter=TierFilter(matchers=(TierMatcher(medium=Medium.CPU),)),
+    )
+    keys = to_keys(range(3))
+    manager.on_new_request(ctx)
+    peer.answers = dict.fromkeys(keys, LookupResult.HIT)
+
+    assert manager.commit_hits(keys, positions_for(keys), ctx) is not None
+    assert first.batches == [[key] for key in keys]
+    assert not disk.batches
+    assert peer.batches == [keys[:2], keys[2:]]
+
+
 @pytest.mark.parametrize("recording_tiers", [6], indirect=True)
-@pytest.mark.parametrize("commit_batch_sizes", [(4, 1)])
+@pytest.mark.parametrize("commit_batch_sizes", [(4, 1, 1)])
 def test_commit_stops_before_next_secondary_probe(recording_tiers):
     manager, _, first, second, peer = recording_tiers
     keys = to_keys(range(6))
@@ -713,7 +765,7 @@ def test_commit_batches_residents_once(recording_tiers):
     assert not first.batches
 
 
-@pytest.mark.parametrize("commit_batch_sizes", [(1, 1), (2, 1)])
+@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (2, 1, 1)])
 def test_claim_batches_in_key_order_and_excludes_peer(recording_tiers):
     """With one free slot the first key wins even when found on a later tier."""
     manager, primary, first, second, peer = recording_tiers

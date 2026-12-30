@@ -96,7 +96,7 @@ def test_create_multiple_tiers():
     parent_ctx, offloading_spec = _make_mock_args()
     configs = [
         {"type": "example", "custom_param": 1},
-        {"type": "example", "custom_param": 2, "batch.size": 8},
+        {"type": "example", "custom_param": 2},
     ]
 
     tiers = [
@@ -109,16 +109,6 @@ def test_create_multiple_tiers():
     assert len(tiers) == 2
     assert all(tier.tier_type == "example" for tier in tiers)
     assert all(isinstance(tier, ExampleSecondaryTierManager) for tier in tiers)
-    assert [tier.commit_batch_size for tier in tiers] == [1, 8]
-
-
-@pytest.mark.parametrize("size", [0, -1, 1.5, True, "2", None])
-def test_invalid_commit_batch_size(size):
-    parent_ctx, offloading_spec = _make_mock_args()
-    with pytest.raises(ValueError, match=r"batch\.size must be a positive integer"):
-        SecondaryTierFactory.create_secondary_tier(
-            {"type": "example", "batch.size": size}, parent_ctx, offloading_spec
-        )
 
 
 @pytest.mark.parametrize("tier_type", ["custom_tier", "cpu", "nvme"])

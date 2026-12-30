@@ -350,8 +350,6 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
-    # Maximum keys per lookup when rechecking a commit on this tier.
-    commit_batch_size: int = 1
     # None when the tier emits no events, also for an instance without __init__.
     events: list[OffloadingEvent] | None = None
 
