@@ -479,19 +479,31 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         return stats
 
 
-def test_commit_batch_sizes_follow_tier_order():
-    tiers = [
+class _BatchedTier(MetricsSecondaryTierManager):
+    commit_batch_size = 8
+
+
+def test_commit_batch_size_overrides_only_the_configured_tier(request):
+    custom = {"type": "_BatchedTier", "module_path": __name__}
+    configs = [
         {"type": "example", "batch.size": 16},
         {"type": "example", "batch.size": 4},
         {"type": "example"},
+        {**custom, "batch.size": 1},
+        custom,
     ]
     spec = TieringOffloadingSpec(
-        make_offloading_config(extra_config={"secondary_tiers": tiers})
+        make_offloading_config(extra_config={"secondary_tiers": configs})
     )
+    parent = _parent_ctx(memoryview(bytearray(16)))
+    tiers = []
+    for config in spec.secondary_tier_configs:
+        tier = SecondaryTierFactory.create_secondary_tier(config, parent, spec)
+        request.addfinalizer(tier.shutdown)
+        tiers.append(tier)
 
-    assert spec.commit_batch_sizes == (16, 4, 1)
-    assert spec.secondary_tier_configs == [{"type": "example"}] * 3
-    assert tiers[0]["batch.size"] == 16
+    assert [tier.commit_batch_size for tier in tiers] == [16, 4, 1, 1, 8]
+    assert configs[0]["batch.size"] == 16
 
 
 @pytest.mark.parametrize("size", [0, -1, 1.5, True, "2", None])
@@ -503,16 +515,9 @@ def test_invalid_commit_batch_size(size):
         TieringOffloadingSpec(config)
 
 
-def test_commit_batch_sizes_must_match_tier_count(manager_lock, request):
-    primary = CPUPrimaryTierOffloadingManager(num_chunks=1, mmap_region=None)
-    request.addfinalizer(primary.shutdown)
-    with pytest.raises(ValueError, match="one entry per secondary tier"):
-        TieringOffloadingManager(manager_lock, primary, commit_batch_sizes=[1])
-
-
 @pytest.fixture
 def commit_batch_sizes():
-    return None
+    return 1, 1, 1
 
 
 @pytest.fixture
@@ -552,12 +557,10 @@ def recording_tiers(manager_lock, request, commit_batch_sizes):
         DiskTier("second"),
         RecordingTier("peer"),
     )
-    manager = TieringOffloadingManager(
-        manager_lock,
-        primary,
-        [first, second, peer],
-        commit_batch_sizes=commit_batch_sizes,
-    )
+    tiers = [first, second, peer]
+    for tier, size in zip(tiers, commit_batch_sizes, strict=True):
+        tier.commit_batch_size = size
+    manager = TieringOffloadingManager(manager_lock, primary, tiers)
     try:
         yield manager, primary, first, second, peer
     finally:

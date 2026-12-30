@@ -24,7 +24,7 @@ Configuration via kv_connector_extra_config:
         when it names an out-of-tree SecondaryTierManager not registered
         via SecondaryTierFactory.register_tier()
       - batch.size: (optional) Maximum keys per commit lookup on this tier
-        (default: 1).
+        (default: 1 for all built-in tiers).
       - Additional tier-specific parameters are passed directly to the tier
         constructor. See each tier's documentation for supported parameters.
 
@@ -86,12 +86,14 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TieringOffloadingMetrics,
 )
-from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.factory import (
+    SecondaryTierFactory,
+    check_commit_batch_size,
+)
 from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
-    validate_commit_batch_sizes,
 )
 
 logger = init_logger(__name__)
@@ -397,12 +399,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         tier_configs = self.extra_config.get("secondary_tiers", [])
         if not isinstance(tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
-        # Keep manager options out of tier constructors and the input intact.
         self.secondary_tier_configs = [cfg.copy() for cfg in tier_configs]
-        self.commit_batch_sizes = tuple(
-            cfg.pop("batch.size", 1) for cfg in self.secondary_tier_configs
-        )
-        validate_commit_batch_sizes(self.commit_batch_sizes)
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
@@ -434,7 +431,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # sensible thresholds for the storage medium.
         bp_defaults = self.extra_config.get("backpressure")
 
-        for tier_cfg in self.secondary_tier_configs:
+        for i, tier_cfg in enumerate(self.secondary_tier_configs):
+            if "batch.size" in tier_cfg:
+                check_commit_batch_size(f"secondary_tiers[{i}]", tier_cfg["batch.size"])
+
             tier_override = tier_cfg.get("backpressure")
             # Overlay from lowest to highest precedence so higher-precedence
             # fields win while lower-precedence ones fill in the gaps.
@@ -528,7 +528,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
-                    commit_batch_sizes=self.commit_batch_sizes,
                 )
                 self._manager = tiering_manager
             except Exception:

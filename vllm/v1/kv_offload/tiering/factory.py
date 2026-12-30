@@ -38,6 +38,12 @@ def _import_class(name: str) -> type:
     return getattr(module, class_name)
 
 
+def check_commit_batch_size(tier: str, size: object) -> int:
+    if type(size) is not int or size < 1:
+        raise ValueError(f"{tier}.batch.size must be a positive integer, got {size!r}")
+    return size
+
+
 class SecondaryTierFactory:
     """Registry for SecondaryTierManager implementations, resolved by type.
 
@@ -72,6 +78,9 @@ class SecondaryTierFactory:
         config = tier_config.copy()
         tier_type = config.pop("type")
         config.pop("module_path", None)
+        batch_size = check_commit_batch_size(
+            tier_type, config.pop("batch.size", tier_cls.commit_batch_size)
+        )
         locality = config.get("locality")
         if locality is not None:
             locality = config["locality"] = Locality(locality)
@@ -99,13 +108,15 @@ class SecondaryTierFactory:
                 for k, v in defaults.items():
                     bp_config.setdefault(k, v)
             bp_detector = detector_cls(policy=policy, **bp_config)
-        return tier_cls(
+        tier = tier_cls(
             offloading_spec=offloading_spec,
             parent_ctx=parent_ctx,
             tier_type=tier_type,
             backpressure_detector=bp_detector,
             **config,
         )
+        tier.commit_batch_size = batch_size
+        return tier
 
     @classmethod
     def get_tier_class(cls, tier_config: dict) -> type[SecondaryTierManager]:

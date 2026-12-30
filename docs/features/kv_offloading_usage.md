@@ -508,8 +508,10 @@ Each entry in `secondary_tiers` is a dict with a required `type` field plus tier
 
 Set `batch.size` on each secondary tier to limit the number of keys per
 `lookup()` call during commit and re-commit. It must be a positive integer
-and defaults to `1` independently on each tier. For example, set
-`"batch.size": 16` in the `fs` entry and `"batch.size": 4` in the `obj` entry.
+and overrides the default for that instance only. All built-in tiers default
+to `1`. A custom tier can set its own `commit_batch_size` class attribute.
+For example, set `"batch.size": 16` in the `fs` entry and `"batch.size": 4`
+in the `obj` entry.
 
 Batching starts with the first primary miss. Each group contains at most
 as many keys as the largest batch size among eligible tiers. Each tier checks
