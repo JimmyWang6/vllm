@@ -894,6 +894,26 @@ def test_commit_checks_eviction_only_for_unpinned_hits(recording_tiers):
     assert primary.eviction_checks == [resident]
 
 
+@pytest.mark.parametrize("commit_batch_sizes", [(1, 1, 1), (1, 4, 1)])
+def test_lookup_stops_filtering_after_all_keys_hit(recording_tiers, commit_batch_sizes):
+    manager, _, first, _, _ = recording_tiers
+    checked = []
+
+    class RecordingFilter(TierFilter):
+        def allows(self, medium, locality):
+            checked.append(medium)
+            return True
+
+    keys = to_keys([1, 2])
+    first.answers = dict.fromkeys(keys, LookupResult.HIT)
+    ctx = ReqContext(req_id="lookup", load_tier_filter=RecordingFilter())
+    manager.on_new_request(ctx)
+
+    assert manager.lookup(keys, ctx) == [LookupResult.HIT_PENDING] * 2
+    assert first.batches == [keys]
+    assert checked == [first.medium]
+
+
 def test_discovery_and_rechecks_share_tier_order_without_double_counting(
     recording_tiers,
 ):
