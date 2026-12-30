@@ -23,6 +23,8 @@ Configuration via kv_connector_extra_config:
       - module_path: (optional) Python import path to load 'type' from
         when it names an out-of-tree SecondaryTierManager not registered
         via SecondaryTierFactory.register_tier()
+      - batch.size: (optional) Maximum keys per commit lookup on this tier
+        (default: 1 for all built-in tiers).
       - Additional tier-specific parameters are passed directly to the tier
         constructor. See each tier's documentation for supported parameters.
 
@@ -69,7 +71,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingParent,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, check_positive_int_option
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -391,9 +393,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
 
         # Parse secondary tier configurations
-        self.secondary_tier_configs = self.extra_config.get("secondary_tiers", [])
-        if not isinstance(self.secondary_tier_configs, list):
+        tier_configs = self.extra_config.get("secondary_tiers", [])
+        if not isinstance(tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
+        self.secondary_tier_configs = [cfg.copy() for cfg in tier_configs]
 
         if self.async_init:
             for _, tier_cls in self._get_secondary_tiers(self.extra_config):
@@ -425,7 +428,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # sensible thresholds for the storage medium.
         bp_defaults = self.extra_config.get("backpressure")
 
-        for tier_cfg in self.secondary_tier_configs:
+        for i, tier_cfg in enumerate(self.secondary_tier_configs):
+            if "batch.size" in tier_cfg:
+                check_positive_int_option(
+                    f"secondary_tiers[{i}].batch.size", tier_cfg["batch.size"]
+                )
+
             tier_override = tier_cfg.get("backpressure")
             # Overlay from lowest to highest precedence so higher-precedence
             # fields win while lower-precedence ones fill in the gaps.
