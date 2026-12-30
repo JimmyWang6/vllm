@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import Locality
-from vllm.v1.kv_offload.config import check_bool_option
+from vllm.v1.kv_offload.config import check_bool_option, check_positive_int_option
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 
@@ -36,12 +36,6 @@ def _import_class(name: str) -> type:
         module_path, class_name = _DEFAULT_PACKAGE, name
     module = importlib.import_module(module_path)
     return getattr(module, class_name)
-
-
-def check_commit_batch_size(tier: str, size: object) -> int:
-    if type(size) is not int or size < 1:
-        raise ValueError(f"{tier}.batch.size must be a positive integer, got {size!r}")
-    return size
 
 
 class SecondaryTierFactory:
@@ -78,9 +72,10 @@ class SecondaryTierFactory:
         config = tier_config.copy()
         tier_type = config.pop("type")
         config.pop("module_path", None)
-        batch_size = check_commit_batch_size(
-            tier_type, config.pop("batch.size", tier_cls.commit_batch_size)
-        )
+        if "batch.size" in config:
+            config["commit_batch_size"] = check_positive_int_option(
+                f"{tier_type}.batch.size", config.pop("batch.size")
+            )
         locality = config.get("locality")
         if locality is not None:
             locality = config["locality"] = Locality(locality)
@@ -108,15 +103,13 @@ class SecondaryTierFactory:
                 for k, v in defaults.items():
                     bp_config.setdefault(k, v)
             bp_detector = detector_cls(policy=policy, **bp_config)
-        tier = tier_cls(
+        return tier_cls(
             offloading_spec=offloading_spec,
             parent_ctx=parent_ctx,
             tier_type=tier_type,
             backpressure_detector=bp_detector,
             **config,
         )
-        tier.commit_batch_size = batch_size
-        return tier
 
     @classmethod
     def get_tier_class(cls, tier_config: dict) -> type[SecondaryTierManager]:

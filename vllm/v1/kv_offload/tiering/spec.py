@@ -71,7 +71,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingParent,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, check_positive_int_option
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -86,10 +86,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TieringOffloadingMetrics,
 )
-from vllm.v1.kv_offload.tiering.factory import (
-    SecondaryTierFactory,
-    check_commit_batch_size,
-)
+from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
     CPUPrimaryTierOffloadingManager,
@@ -433,7 +430,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         for i, tier_cfg in enumerate(self.secondary_tier_configs):
             if "batch.size" in tier_cfg:
-                check_commit_batch_size(f"secondary_tiers[{i}]", tier_cfg["batch.size"])
+                check_positive_int_option(
+                    f"secondary_tiers[{i}].batch.size", tier_cfg["batch.size"]
+                )
 
             tier_override = tier_cfg.get("backpressure")
             # Overlay from lowest to highest precedence so higher-precedence
