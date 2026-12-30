@@ -22,10 +22,10 @@ Key Design Principles:
 import functools
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from itertools import chain
+from itertools import chain, islice
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -499,6 +499,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+        self._batch_commits = any(
+            tier.commit_batch_size > 1 for tier in self.secondary_tiers
+        )
         self._offloading_parent = offloading_parent
         # Requests whose async probes resolved and that should be re-looked-up
         # at the next safe point. Filled by ParentManager.refresh_request from
@@ -1593,6 +1596,48 @@ class TieringOffloadingManager(OffloadingManager):
         for state, plan_keys in self._plans_containing(keys):
             self._pin_readable(state, plan_keys)
 
+    def _probe_commit_batches(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+        misses: Iterator[int],
+        results: list[LookupResult],
+        sources: list[int | None],
+    ) -> None:
+        """Pass only unresolved keys to the next tier, in request order."""
+        tiers = [
+            i
+            for i, tier in enumerate(self.secondary_tiers)
+            if tier.access_mode.can_read
+            and req_context.load_tier_filter.allows(tier.medium, tier.locality)
+        ]
+        if not tiers:
+            return
+
+        def unresolved(i: int, indices: Iterator[int]) -> Iterator[int]:
+            tier = self.secondary_tiers[i]
+            size = min(tier.commit_batch_size, len(keys))
+            while batch := list(islice(indices, size)):
+                answers = tier.lookup([keys[idx] for idx in batch], req_context)
+                for idx, answer in zip(batch, answers, strict=True):
+                    if answer is LookupResult.HIT:
+                        results[idx] = LookupResult.HIT_PENDING
+                        sources[idx] = i
+                    else:
+                        yield idx
+
+        # Fail fast on a cold prefix. Bound how far a sparse downstream
+        # batch can pull ahead while waiting for enough upstream misses.
+        window = max(self.secondary_tiers[i].commit_batch_size for i in tiers)
+        size = 1
+        while batch := list(islice(misses, size)):
+            pending: Iterator[int] = iter(batch)
+            for i in tiers:
+                pending = unresolved(i, pending)
+            if next(pending, None) is not None:
+                break
+            size = min(window, len(keys))
+
     def _locate(
         self,
         keys: Sequence[OffloadKey],
@@ -1611,6 +1656,9 @@ class TieringOffloadingManager(OffloadingManager):
             misses = (
                 idx for idx, result in enumerate(results) if result is LookupResult.MISS
             )
+            if stop_on_miss and self._batch_commits:
+                self._probe_commit_batches(keys, req_context, misses, results, sources)
+                return zip(keys, results, sources, strict=True)
 
             def probe(i: int, batch: Sequence[OffloadKey]) -> Sequence[LookupResult]:
                 return self.secondary_tiers[i].lookup(batch, req_context)

@@ -72,6 +72,12 @@ class SecondaryTierFactory:
         config = tier_config.copy()
         tier_type = config.pop("type")
         config.pop("module_path", None)
+        batch_size = config.pop("batch.size", 1)
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError(
+                f"Secondary tier {tier_type!r}: batch.size must be a positive "
+                f"integer, got {batch_size!r}"
+            )
         locality = config.get("locality")
         if locality is not None:
             locality = config["locality"] = Locality(locality)
@@ -99,13 +105,15 @@ class SecondaryTierFactory:
                 for k, v in defaults.items():
                     bp_config.setdefault(k, v)
             bp_detector = detector_cls(policy=policy, **bp_config)
-        return tier_cls(
+        tier = tier_cls(
             offloading_spec=offloading_spec,
             parent_ctx=parent_ctx,
             tier_type=tier_type,
             backpressure_detector=bp_detector,
             **config,
         )
+        tier.commit_batch_size = batch_size
+        return tier
 
     @classmethod
     def get_tier_class(cls, tier_config: dict) -> type[SecondaryTierManager]:
