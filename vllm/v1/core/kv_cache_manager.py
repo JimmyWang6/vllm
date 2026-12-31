@@ -757,8 +757,40 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        # For one dense group, a full prefix block costs at most one free
+        # block, even when evictable. If the whole sequence fits at that
+        # price, neither capacity check needs to scan the hit's refcounts.
+        admission_bound = None
+        if (
+            num_new_computed_tokens
+            and full_sequence_must_fit
+            and not request.num_computed_tokens
+            and not num_external_computed_tokens
+            and not num_lookahead_tokens
+            and not num_encoder_tokens
+            and len(self.coordinator.single_type_managers) == 1
+        ):
+            manager = self.coordinator.single_type_managers[0]
+            if (
+                type(manager) is FullAttentionManager
+                and num_new_computed_tokens
+                == len(new_computed_block_list[0]) * manager.block_size
+            ):
+                upper = cdiv(
+                    max(
+                        request.num_tokens + num_decode_step_tokens,
+                        num_new_computed_tokens + num_new_tokens,
+                    ),
+                    manager.block_size,
+                )
+                if (
+                    upper + watermark_blocks + reserved_blocks
+                    <= self.get_num_free_blocks()
+                ):
+                    admission_bound = upper
+
         full_sequence_shortfall = 0
-        if full_sequence_must_fit:
+        if full_sequence_must_fit and admission_bound is None:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
@@ -803,19 +835,22 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
-            new_computed_blocks=new_computed_block_list,
-            num_encoder_tokens=num_encoder_tokens,
-            total_computed_tokens=num_local_computed_tokens
-            + num_external_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            prefill_end=prefill_end,
-            num_prompt_tokens=request.num_prompt_tokens,
-            reachable_boundaries=boundaries,
-        )
+        if admission_bound is not None:
+            num_blocks_to_allocate = admission_bound
+        else:
+            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_tokens_need_slot,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=num_encoder_tokens,
+                total_computed_tokens=num_local_computed_tokens
+                + num_external_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+                reachable_boundaries=boundaries,
+            )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.

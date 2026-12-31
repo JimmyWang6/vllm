@@ -6558,6 +6558,52 @@ def test_full_sequence_admission_preserves_reserved_device_blocks(
     assert (blocks is not None) is fits
 
 
+@pytest.mark.parametrize(
+    "shared,reserved,decode,watermark,fits",
+    [
+        (False, 2, 0, 0.0, True),
+        (False, 3, 0, 0.0, False),
+        (False, 2, 1, 0.0, False),
+        (False, 2, 0, 0.125, False),
+        (True, 2, 0, 0.0, True),
+        (True, 3, 0, 0.0, False),
+    ],
+)
+def test_full_sequence_admission_with_local_prefix(
+    shared, reserved, decode, watermark, fits
+):
+    """An active prefix costs no free blocks, but an evictable one does."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 8),  # Seven usable blocks.
+        max_model_len=128,
+        hash_block_size=16,
+        watermark=watermark,
+    )
+    prefix = list(range(48))
+    seed = make_request("seed", prefix, 16, sha256)
+    assert manager.allocate_slots(seed, 48) is not None
+    if not shared:
+        manager.free(seed)
+    manager.new_step_starts()
+
+    request = make_request("chunk", prefix + list(range(32)), 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(request)
+    assert hit == 48
+    free = manager.get_num_free_blocks()
+    result = manager.allocate_slots(
+        request,
+        16,
+        num_new_computed_tokens=hit,
+        new_computed_blocks=blocks,
+        full_sequence_must_fit=True,
+        reserved_blocks=reserved,
+        num_decode_step_tokens=decode,
+    )
+    assert (result is not None) is fits
+    consumed = (1 if shared else 4) if fits else 0
+    assert manager.get_num_free_blocks() == free - consumed
+
+
 def test_can_fit_full_sequence_full_attention_still_gates_oversized():
     """The cap only loosens the SWA group; a prompt that exceeds the
     full-attention pool capacity must still be rejected."""
