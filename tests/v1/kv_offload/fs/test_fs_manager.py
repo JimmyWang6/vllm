@@ -195,6 +195,26 @@ def test_index_evicts_least_recently_used(manager):
     assert _resolve(manager, k2) is LookupResult.MISS
 
 
+def test_lookup_keeps_lru_order_across_a_disk_hit(manager, mapper):
+    """A disk hit can evict a later indexed hit. The last two hits of the
+    batch should remain indexed, in input order."""
+    first, disk, last = _key(1), _key(2), _key(3)
+    _store(manager, first)
+    _store(manager, last)
+    _write_file(mapper, disk)
+
+    keys = [first, disk, last]
+    deadline = time.monotonic() + 10
+    while LookupResult.RETRY in (results := manager.lookup(keys, _CTX)):
+        assert time.monotonic() < deadline
+        manager.on_schedule_end(_STEP_END)
+        time.sleep(0.01)
+    assert list(results) == [LookupResult.HIT] * 3
+    assert _resolve(manager, first) is LookupResult.MISS
+    _store(manager, _key(4))
+    assert manager.lookup([last], _CTX)[0] is LookupResult.HIT
+
+
 def test_commit_accepts_keys_the_index_dropped(manager, mapper):
     """A request with more keys than the index holds evicts its own earliest
     keys during the lookup; the commit must still accept the whole load."""
