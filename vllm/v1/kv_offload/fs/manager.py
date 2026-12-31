@@ -81,32 +81,38 @@ class FSOffloadingManager(OffloadingManager):
         *,
         record_sync: bool = True,
     ) -> Sequence[LookupResult]:
+        index = self._index
+        hit = LookupResult.HIT
         results = [LookupResult.MISS] * len(keys)
         unprobed: list[int] = []
         for i, key in enumerate(keys):
-            if key in self._index:
-                results[i] = LookupResult.HIT
+            if key in index:
+                results[i] = hit
+                if not unprobed:
+                    index.move_to_end(key)
             elif key in self._storing:
                 results[i] = LookupResult.HIT_PENDING
             else:
                 unprobed.append(i)
-        if unprobed:
-            found = self._fs_lookup.lookup([keys[i] for i in unprobed], req_context)
-            assert len(found) == len(unprobed)
-            for i, hit in zip(unprobed, found):
-                if hit is None:
-                    results[i] = LookupResult.RETRY
-                elif hit:
-                    results[i] = LookupResult.HIT
-        # Touch indexed hits and insert disk hits in input order, so a mixed
-        # batch keeps its LRU order.
-        for key, result in zip(keys, results):
-            if result is not LookupResult.HIT:
-                continue
-            if key in self._index:
-                self._index.move_to_end(key)
-            else:
-                self._remember(key)
+        if not unprobed:
+            return results
+
+        found = self._fs_lookup.lookup([keys[i] for i in unprobed], req_context)
+        assert len(found) == len(unprobed)
+        for i, present in zip(unprobed, found):
+            if present is None:
+                results[i] = LookupResult.RETRY
+            elif present:
+                results[i] = hit
+        # After the first disk probe, apply both kinds of hits in input
+        # order. An earlier disk hit can evict a later indexed hit.
+        for i in range(unprobed[0], len(keys)):
+            if results[i] is hit:
+                key = keys[i]
+                if key in index:
+                    index.move_to_end(key)
+                else:
+                    self._remember(key)
         return results
 
     @override
